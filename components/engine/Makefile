@@ -1,13 +1,30 @@
 CXX    ?= g++
 MPICXX ?= mpicxx
+AR     ?= ar
 ISA    ?= native
+UNAME_M := $(shell uname -m)
 export OMPI_CXX := $(CXX)
 export MPICH_CXX := $(CXX)
 
-ifeq ($(ISA),native)
-  ARCH_FLAGS := -march=native
+ifeq ($(UNAME_M),aarch64)
+  ARMV9_CPU_FLAGS := $(shell $(CXX) -mcpu=hip12 -x c++ -c /dev/null -o /dev/null 2>/dev/null && echo -mcpu=hip12 || echo -march=armv9-a+sve2)
+  ifeq ($(ISA),armv9)
+    ARCH_FLAGS := $(ARMV9_CPU_FLAGS)
+  else ifeq ($(ISA),armv9-nosme)
+    ARCH_FLAGS := $(ARMV9_CPU_FLAGS)
+  else ifeq ($(ISA),armv8)
+    ARCH_FLAGS := -march=armv8.2-a+dotprod
+  else ifeq ($(ISA),scalar)
+    ARCH_FLAGS := -march=armv8-a
+  else
+    ARCH_FLAGS := -mcpu=native
+  endif
 else
-  ARCH_FLAGS :=
+  ifeq ($(ISA),native)
+    ARCH_FLAGS := -march=native
+  else
+    ARCH_FLAGS :=
+  endif
 endif
 
 EXTRA_CXXFLAGS ?=
@@ -110,16 +127,16 @@ cactus_hal2maf_mpi_main.o: ../chal/cactus_hal2maf_mpi_main.cpp $(ENGINE_HEADERS)
 
 librc_engine.a: $(OBJS)
 	rm -f $@
-	ar rcs $@ $(OBJS)
+	$(AR) rcs $@ $(OBJS)
 
 rabbit-cactus: rc_cactus_main.o $(STATIC_LIBS)
 	$(CXX) $(CXXFLAGS) rc_cactus_main.o -Wl,--start-group $(STATIC_LIBS) -Wl,--end-group $(ZLIB_LIBS) $(CUDA_LIBS) -lpthread -lm -o $@ -fopenmp $(EXTRA_LDFLAGS)
 
 rabbit-cactus-mpi: rc_cactus_mpi_main.o $(MPI_OBJS) $(STATIC_LIBS)
-	$(MPICXX) $(CXXFLAGS) rc_cactus_mpi_main.o $(MPI_OBJS) -Wl,--start-group $(STATIC_LIBS) -Wl,--end-group $(ZLIB_LIBS) $(CUDA_LIBS) -lpthread -lm -o $@ -fopenmp
+	$(MPICXX) $(CXXFLAGS) rc_cactus_mpi_main.o $(MPI_OBJS) -Wl,--start-group $(STATIC_LIBS) -Wl,--end-group $(ZLIB_LIBS) $(CUDA_LIBS) -lpthread -lm -o $@ -fopenmp $(EXTRA_LDFLAGS)
 
 rabbit-cactus-hal2maf-mpi: cactus_hal2maf_mpi_main.o rc_mpi_transport.o
-	$(MPICXX) $(CXXFLAGS) cactus_hal2maf_mpi_main.o rc_mpi_transport.o -Wl,--start-group ../chal/librc_chal.a $(CONS_LIBDIR)/libabpoa.a $(CONS_LIBDIR)/sonLib.a ../../deps/zstd/libzstd.a ../../deps/libdeflate/libdeflate.a -Wl,--end-group $(ZLIB_LIBS) -lpthread -lm -o $@ -fopenmp
+	$(MPICXX) $(CXXFLAGS) cactus_hal2maf_mpi_main.o rc_mpi_transport.o -Wl,--start-group ../chal/librc_chal.a $(CONS_LIBDIR)/libabpoa.a $(CONS_LIBDIR)/sonLib.a ../../deps/zstd/libzstd.a ../../deps/libdeflate/libdeflate.a -Wl,--end-group $(ZLIB_LIBS) -lpthread -lm -o $@ -fopenmp $(EXTRA_LDFLAGS)
 
 clean:
 	rm -f $(OBJS) $(MPI_OBJS) rc_cactus_main.o rc_cactus_mpi_main.o cactus_hal2maf_mpi_main.o librc_engine.a rabbit-cactus rabbit-cactus-mpi rabbit-cactus-hal2maf-mpi

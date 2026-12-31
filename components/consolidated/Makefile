@@ -6,6 +6,11 @@ CC      ?= gcc
 CXX     ?= g++
 AR      ?= ar
 RANLIB  ?= ranlib
+ISA     ?= native
+SIMDE_DIR ?=
+EXTRA_CFLAGS   ?=
+EXTRA_CXXFLAGS ?=
+EXTRA_LDFLAGS  ?=
 
 UNAME_M := $(shell uname -m)
 ifeq ($(UNAME_M),x86_64)
@@ -13,17 +18,42 @@ ifeq ($(UNAME_M),x86_64)
   ABPOA_SIMD_DEF := -D__AVX2__
   MINIPOA_SIMD_FLAGS := -mavx2 -DENABLE_AVX2
   LOOP_ALIGN := $(shell $(CC) -falign-loops=32 -Werror -x c -c /dev/null -o /dev/null 2>/dev/null && echo -falign-loops=32)
+  SIMDE_INC :=
+  SIMDE_STAMP :=
 else ifeq ($(UNAME_M),aarch64)
-  ARCH_FLAGS ?= -march=armv8-a+simd
+  ARMV9_CPU_FLAGS := $(shell $(CC) -mcpu=hip12 -x c -c /dev/null -o /dev/null 2>/dev/null && echo -mcpu=hip12 || echo -march=armv9-a+sve2)
+  ifeq ($(ISA),armv9)
+    ARCH_FLAGS := $(ARMV9_CPU_FLAGS)
+  else ifeq ($(ISA),armv9-nosme)
+    ARCH_FLAGS := $(ARMV9_CPU_FLAGS)
+  else ifeq ($(ISA),armv8)
+    ARCH_FLAGS := -march=armv8.2-a+dotprod
+  else ifeq ($(ISA),scalar)
+    ARCH_FLAGS := -march=armv8-a
+  else
+    ARCH_FLAGS := -mcpu=native
+  endif
   ABPOA_SIMD_DEF := -D__AVX2__ -DUSE_SIMDE -DSIMDE_ENABLE_NATIVE_ALIASES
-  MINIPOA_SIMD_FLAGS := -march=armv8-a+simd -DENABLE_SSE2 -DUSE_SIMDE -DSIMDE_ENABLE_NATIVE_ALIASES
+  MINIPOA_SIMD_FLAGS := $(ARCH_FLAGS) -DENABLE_SSE2 -DUSE_SIMDE -DSIMDE_ENABLE_NATIVE_ALIASES
   LOOP_ALIGN :=
+  RESOLVED_SIMDE_DIR := $(if $(SIMDE_DIR),$(SIMDE_DIR),$(firstword $(wildcard deps/simde /work_ssd/software/soft/app/cactus/2.9.2/env/include/simde)))
+  ifneq ($(RESOLVED_SIMDE_DIR),)
+    SIMDE_STAMP := build/simde_root/.ready
+    SIMDE_INC   := -Ibuild/simde_root -Ibuild/simde_root/simde
+  else
+    SIMDE_STAMP :=
+    SIMDE_INC   :=
+  endif
 else
   ARCH_FLAGS ?= -O3
   ABPOA_SIMD_DEF := -D__SSE2__ -DUSE_SIMDE -DSIMDE_ENABLE_NATIVE_ALIASES
   MINIPOA_SIMD_FLAGS := -msse4.1 -DENABLE_SSE2
   LOOP_ALIGN :=
+  SIMDE_INC :=
+  SIMDE_STAMP :=
 endif
+
+CLANG_C_WARN := $(if $(findstring clang,$(CC)),-Wno-deprecated-non-prototype,)
 
 ROOT_DIR   := $(abspath ../..)
 BIN_DIR    := $(ROOT_DIR)/bin
@@ -31,7 +61,7 @@ DROPIN_DIR := $(ROOT_DIR)/dropin
 BUILD_DIR  := build
 LIB_DIR    := $(BUILD_DIR)/lib
 
-COMMON_OPT := -O3 $(ARCH_FLAGS) -g -fopenmp -fno-strict-aliasing -funroll-loops -fno-semantic-interposition -fsigned-char -DNDEBUG
+COMMON_OPT := -O3 $(ARCH_FLAGS) -g -fPIC -fopenmp -fno-strict-aliasing -funroll-loops -fno-semantic-interposition -fsigned-char -DNDEBUG
 
 ifeq ($(wildcard /usr/include/zlib.h),)
   ifneq ($(wildcard $(HOME)/anaconda3/include/zlib.h),)
@@ -39,9 +69,11 @@ ifeq ($(wildcard /usr/include/zlib.h),)
     EXT_LIB := -L$(HOME)/anaconda3/lib -Wl,-rpath,$(HOME)/anaconda3/lib
   endif
 endif
+BZ2_LIB := $(shell printf 'int main(void){return 0;}\n' | $(CC) -x c - -lbz2 -o /dev/null 2>/dev/null && echo -lbz2)
 
 INC_FLAGS := \
   $(EXT_INC) \
+  $(SIMDE_INC) \
   -Icactus/api/inc \
   -Icactus/api/impl \
   -Icactus/setup/inc \
@@ -63,8 +95,8 @@ INC_FLAGS := \
   -Ideps/minipoa/include \
   -Ideps/mimalloc/include
 
-CACTUS_CFLAGS := $(COMMON_OPT) -std=gnu99 $(INC_FLAGS) $(ABPOA_SIMD_DEF) -DHAVE_MINIPOA -Wno-unused-function -Wno-deprecated-declarations
-CACTUS_CXXFLAGS := $(COMMON_OPT) -std=gnu++14 $(INC_FLAGS) -Wno-deprecated-declarations
+CACTUS_CFLAGS := $(COMMON_OPT) -std=gnu99 $(INC_FLAGS) $(ABPOA_SIMD_DEF) -DHAVE_MINIPOA -Wno-unused-function -Wno-deprecated-declarations $(CLANG_C_WARN) $(EXTRA_CFLAGS)
+CACTUS_CXXFLAGS := $(COMMON_OPT) -std=gnu++14 $(INC_FLAGS) -Wno-deprecated-declarations $(EXTRA_CXXFLAGS)
 
 # 0. mimalloc high-performance lock-free thread-local allocator override
 MIMALLOC_OBJ := $(BUILD_DIR)/deps/mimalloc/src/static.o
@@ -211,7 +243,7 @@ $(TARGET_BIN): $(MIMALLOC_OBJ) $(PIPE_OBJS) $(ARCHIVES)
 	  -Wl,--end-group \
 	  $(LIB_DIR)/libabpoa.a \
 	  $(LIB_DIR)/libminipoa.a \
-	  $(EXT_LIB) -lz -lbz2 -lpthread -ldl -lm
+	  $(EXT_LIB) $(EXTRA_LDFLAGS) -lz $(BZ2_LIB) -lpthread -ldl -lm
 
 # Archive rules
 $(LIB_DIR)/sonLib.a: $(SONLIB_OBJS)
@@ -275,10 +307,17 @@ $(MIMALLOC_OBJ): deps/mimalloc/src/static.c
 	@mkdir -p $(dir $@)
 	$(CC) -O3 $(ARCH_FLAGS) -g -DNDEBUG -DMI_DEBUG=0 -DMI_MALLOC_OVERRIDE -fPIC -ftls-model=initial-exec -Wno-unused-function -Ideps/mimalloc/include -Ideps/mimalloc/src -c $< -o $@
 
-# Specialized compilation rules for abPOA & minipoa
-ABPOA_CFLAGS := -O3 -g -Wall -Wno-unused-function -Wno-misleading-indentation $(ABPOA_SIMD_DEF) $(EXT_INC) -Ideps/abPOA/include -Ideps/abPOA/src
+ifneq ($(SIMDE_STAMP),)
+$(SIMDE_STAMP):
+	@mkdir -p $(BUILD_DIR)/simde_root
+	@ln -sfn "$(abspath $(RESOLVED_SIMDE_DIR))" $(BUILD_DIR)/simde_root/simde
+	@touch $@
+endif
 
-$(BUILD_DIR)/deps/abPOA/src/%.o: deps/abPOA/src/%.c
+# Specialized compilation rules for abPOA & minipoa
+ABPOA_CFLAGS := -O3 -g -fPIC -D_GNU_SOURCE -Wall -Wno-unused-function -Wno-misleading-indentation $(CLANG_C_WARN) $(ABPOA_SIMD_DEF) $(EXT_INC) $(SIMDE_INC) -Ideps/abPOA/include -Ideps/abPOA/src $(EXTRA_CFLAGS)
+
+$(BUILD_DIR)/deps/abPOA/src/%.o: deps/abPOA/src/%.c | $(SIMDE_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(ABPOA_CFLAGS) $(ARCH_FLAGS) -c $< -o $@
 
@@ -314,20 +353,20 @@ $(BUILD_DIR)/deps/abPOA/src/abpoa_dispatch_simd_avx512bw.o: deps/abPOA/src/abpoa
 	@mkdir -p $(dir $@)
 	$(CC) $(ABPOA_CFLAGS) -DABPOA_SIMD_DISPATCH -mavx512bw -c $< -o $@
 
-$(BUILD_DIR)/deps/minipoa/src/%.o: deps/minipoa/src/%.cpp
+$(BUILD_DIR)/deps/minipoa/src/%.o: deps/minipoa/src/%.cpp | $(SIMDE_STAMP)
 	@mkdir -p $(dir $@)
-	$(CXX) -O3 -g $(EXT_INC) -Ideps/minipoa/include $(MINIPOA_SIMD_FLAGS) -fopenmp -std=c++11 -c $< -o $@
+	$(CXX) -O3 -g -fPIC $(EXT_INC) $(SIMDE_INC) -Ideps/minipoa/include $(MINIPOA_SIMD_FLAGS) -fopenmp -std=c++11 $(EXTRA_CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/deps/minipoa/src/%.o: deps/minipoa/src/%.c
+$(BUILD_DIR)/deps/minipoa/src/%.o: deps/minipoa/src/%.c | $(SIMDE_STAMP)
 	@mkdir -p $(dir $@)
-	$(CC) -O3 -g $(EXT_INC) -Ideps/minipoa/include $(MINIPOA_SIMD_FLAGS) -std=gnu11 -c $< -o $@
+	$(CC) -O3 -g -fPIC $(EXT_INC) $(SIMDE_INC) -Ideps/minipoa/include $(MINIPOA_SIMD_FLAGS) -std=gnu11 $(CLANG_C_WARN) $(EXTRA_CFLAGS) -c $< -o $@
 
 # Generic rules for Cactus + sonLib + cPecan + pinchesAndCacti + matchingAndOrdering + paffy
-$(BUILD_DIR)/%.o: %.c
+$(BUILD_DIR)/%.o: %.c | $(SIMDE_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(CACTUS_CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/%.o: %.cpp
+$(BUILD_DIR)/%.o: %.cpp | $(SIMDE_STAMP)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CACTUS_CXXFLAGS) -c $< -o $@
 

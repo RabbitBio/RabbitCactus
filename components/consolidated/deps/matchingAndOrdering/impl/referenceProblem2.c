@@ -60,7 +60,11 @@ typedef struct {
 struct _refAdjList {
     RefEdgeVec *vecs;
     int64_t     nodeNumber;
+    uint64_t    listId;
+    uint64_t    mutationEpoch;
 };
+
+static uint64_t gNextRefAdjListId = 1;
 
 static inline uint32_t refEdgeVec_hash(int64_t k) {
     uint64_t x = (uint64_t) k * 11400714819323198485ULL;
@@ -111,6 +115,8 @@ refAdjList *refAdjList_construct(int64_t nodeNumber) {
     refAdjList *aL = st_malloc(sizeof(refAdjList));
     aL->nodeNumber = nodeNumber;
     aL->vecs = st_calloc((size_t) (nodeNumber * 2), sizeof(RefEdgeVec));
+    aL->listId = __sync_fetch_and_add(&gNextRefAdjListId, 1);
+    aL->mutationEpoch = 0;
     return aL;
 }
 
@@ -151,6 +157,7 @@ double refAdjList_getWeight(refAdjList *aL, int64_t n1, int64_t n2) {
 }
 
 static void refAdjList_setWeightP(refAdjList *aL, int64_t n1, int64_t n2, double weight, bool addToWeight) {
+    aL->mutationEpoch++;
     RefEdgeVec *v = &aL->vecs[convertN(aL, n1)];
     checkN(n2, aL->nodeNumber);
     int32_t idx = refEdgeVec_find(v, n2);
@@ -314,10 +321,28 @@ struct _reference {
     int64_t nodeNumber;
     referenceTerm **nodesInGraph;
     stList *referenceIntervals;
+    referenceTerm *freeTermHead;
+    refAdjList *activeDAL;
+    uint64_t cachedDALId;
+    uint64_t cachedDALEpoch;
+    double *nextDirectW;
+    int64_t nextDirectWCap;
+    bool directWeightsValid;
+    void *scratchBuf;
+    size_t scratchBytes;
 };
 
+static inline referenceTerm *reference_allocTerm(refOrdering *ref) {
+    if (ref->freeTermHead != NULL) {
+        referenceTerm *rT = ref->freeTermHead;
+        ref->freeTermHead = rT->nTerm;
+        return rT;
+    }
+    return st_malloc(sizeof(referenceTerm));
+}
+
 refOrdering *reference_construct(int64_t estimatedNodeNumber) {
-    refOrdering *ref = st_malloc(sizeof(refOrdering));
+    refOrdering *ref = st_calloc(1, sizeof(refOrdering));
     ref->nodeNumber = estimatedNodeNumber;
     ref->nodesInGraph = st_calloc(estimatedNodeNumber, sizeof(referenceTerm *));
     ref->referenceIntervals = stList_construct();
@@ -330,6 +355,13 @@ void reference_destruct(refOrdering *ref) {
             free(ref->nodesInGraph[i]);
         }
     }
+    while (ref->freeTermHead != NULL) {
+        referenceTerm *next = ref->freeTermHead->nTerm;
+        free(ref->freeTermHead);
+        ref->freeTermHead = next;
+    }
+    free(ref->nextDirectW);
+    free(ref->scratchBuf);
     free(ref->nodesInGraph);
     stList_destruct(ref->referenceIntervals);
     free(ref);
@@ -355,6 +387,7 @@ void reference_insertNodeP(refOrdering *ref, referenceTerm *rT) {
 }
 
 void reference_makeNewInterval(refOrdering *ref, int64_t firstNode, int64_t lastNode) {
+    ref->directWeightsValid = false;
     assert(!reference_inGraph(ref, firstNode));
     assert(!reference_inGraph(ref, lastNode));
     referenceTerm *rTF = st_malloc(sizeof(referenceTerm)), *rTL = st_malloc(sizeof(referenceTerm));
@@ -374,6 +407,7 @@ void reference_makeNewInterval(refOrdering *ref, int64_t firstNode, int64_t last
 }
 
 void reference_removeIntervals(refOrdering *ref, stSortedSet *firstNodesOfIntervalsToRemove) {
+    ref->directWeightsValid = false;
     stList *updatedReferenceIntervals = stList_construct();
     for(int64_t i=0;i<stList_length(ref->referenceIntervals); i++) {
         int64_t node = reference_getFirstOfInterval(ref, i);
@@ -402,7 +436,7 @@ void reference_removeIntervals(refOrdering *ref, stSortedSet *firstNodesOfInterv
 }
 
 void reference_insertNode(refOrdering *ref, int64_t pNode, int64_t node) {
-    referenceTerm *rT = st_malloc(sizeof(referenceTerm)), *rTP;
+    referenceTerm *rT = reference_allocTerm(ref), *rTP;
     rT->node = node;
     rTP = reference_getTerm(ref, pNode);
     assert(rTP != NULL);
@@ -413,6 +447,19 @@ void reference_insertNode(refOrdering *ref, int64_t pNode, int64_t node) {
     rT->nTerm->pTerm = rT;
     rT->first = rTP->first;
     reference_insertNodeP(ref, rT);
+    if (ref->activeDAL != NULL && ref->directWeightsValid) {
+        refAdjList *dAL = ref->activeDAL;
+        int64_t absP = llabs(rTP->node), absT = llabs(rT->node), absN = llabs(rT->nTerm->node);
+        if (absP <= dAL->nodeNumber && absT <= dAL->nodeNumber && absN <= dAL->nodeNumber &&
+            absP <= ref->nextDirectWCap && absT <= ref->nextDirectWCap) {
+            ref->nextDirectW[absP - 1] = refAdjList_getWeight(dAL, -rTP->node, rT->node);
+            ref->nextDirectW[absT - 1] = refAdjList_getWeight(dAL, -rT->node, rT->nTerm->node);
+        } else {
+            ref->directWeightsValid = false;
+        }
+    } else {
+        ref->directWeightsValid = false;
+    }
     //Deal with indices
     assert(rT->nTerm->index - rTP->index >= 1);
     if (rT->nTerm->index - rTP->index == 1) { //Need to rebalance
@@ -451,10 +498,24 @@ static void reference_removeNode(refOrdering *ref, int64_t n) {
     if (rT->pTerm == NULL || rT->nTerm == NULL) {
         return;
     }
+    referenceTerm *rTP = rT->pTerm;
+    referenceTerm *rTN = rT->nTerm;
     ref->nodesInGraph[llabs(n)-1] = NULL;
-    rT->nTerm->pTerm = rT->pTerm;
-    rT->pTerm->nTerm = rT->nTerm;
-    free(rT);
+    rTN->pTerm = rTP;
+    rTP->nTerm = rTN;
+    if (ref->activeDAL != NULL && ref->directWeightsValid) {
+        refAdjList *dAL = ref->activeDAL;
+        int64_t absP = llabs(rTP->node), absN = llabs(rTN->node);
+        if (absP <= dAL->nodeNumber && absN <= dAL->nodeNumber && absP <= ref->nextDirectWCap) {
+            ref->nextDirectW[absP - 1] = refAdjList_getWeight(dAL, -rTP->node, rTN->node);
+        } else {
+            ref->directWeightsValid = false;
+        }
+    } else {
+        ref->directWeightsValid = false;
+    }
+    rT->nTerm = ref->freeTermHead;
+    ref->freeTermHead = rT;
 }
 
 bool reference_inGraph(refOrdering *ref, int64_t n) {
@@ -552,6 +613,7 @@ static void setFirstPointer(referenceTerm *term, referenceTerm *firstTerm) {
 }
 
 void reference_translocateIntervals(refOrdering *ref, int64_t pNode1, int64_t nNode2) {
+    ref->directWeightsValid = false;
     referenceTerm *pNode1Term = reference_getTerm(ref, pNode1);
     assert(pNode1Term != NULL);
     referenceTerm *nNode1Term = pNode1Term->nTerm;
@@ -602,6 +664,43 @@ int64_t reference_getMaximumNode(refOrdering *ref) {
  * Reference algorithm (Mode 1A byte-exact flat zero-malloc fast path)
  */
 
+static void reference_bindDirectWeights(refOrdering *ref, refAdjList *dAL) {
+    if (ref->directWeightsValid && ref->cachedDALId == dAL->listId &&
+        ref->cachedDALEpoch == dAL->mutationEpoch && ref->nextDirectWCap >= dAL->nodeNumber) {
+        ref->activeDAL = dAL;
+        return;
+    }
+    int64_t needCap = ref->nodeNumber > dAL->nodeNumber ? ref->nodeNumber : dAL->nodeNumber;
+    if (needCap > ref->nextDirectWCap) {
+        free(ref->nextDirectW);
+        ref->nextDirectW = st_calloc((size_t)(needCap > 0 ? needCap : 1), sizeof(double));
+        ref->nextDirectWCap = needCap;
+    }
+    const int64_t nIntervals = reference_getIntervalNumber(ref);
+    for (int64_t iv = 0; iv < nIntervals; iv++) {
+        referenceTerm *rT = stList_get(ref->referenceIntervals, iv);
+        while (rT != NULL && rT->nTerm != NULL) {
+            int64_t absU = llabs(rT->node);
+            int64_t absV = llabs(rT->nTerm->node);
+            ref->nextDirectW[absU - 1] = (absU <= dAL->nodeNumber && absV <= dAL->nodeNumber)
+                ? refAdjList_getWeight(dAL, -rT->node, rT->nTerm->node)
+                : 0.0;
+            rT = rT->nTerm;
+        }
+    }
+    ref->cachedDALId = dAL->listId;
+    ref->cachedDALEpoch = dAL->mutationEpoch;
+    ref->directWeightsValid = true;
+    ref->activeDAL = dAL;
+}
+
+typedef struct {
+    referenceTerm *first;
+    int64_t        index;
+    uint32_t       edgeIdx;
+    uint32_t       pad;
+} RelSortKey;
+
 typedef struct {
     referenceTerm *first;
     int64_t        index;
@@ -617,22 +716,21 @@ typedef struct {
     int64_t        adjNode;
     double         edgeWeight;
     long double    score;
-    bool           previous;
-    bool           equivalentInsertPoints;
+    uint8_t        equivalentInsertPoints;
 } FlatInsertPoint;
 
-static inline bool flatRelEdgeLess(const FlatRelEdge *a, const FlatRelEdge *b) {
+static inline bool relSortKeyLess(const RelSortKey *a, const RelSortKey *b) {
     if (a->first != b->first) return a->first < b->first;
     return a->index < b->index;
 }
 
-static void sortFlatRelEdges(FlatRelEdge *arr, size_t n) {
+static void sortRelKeys(RelSortKey *arr, size_t n) {
     if (n <= 1) return;
     if (n <= 24) {
         for (size_t i = 1; i < n; i++) {
-            FlatRelEdge key = arr[i];
+            RelSortKey key = arr[i];
             size_t j = i;
-            while (j > 0 && flatRelEdgeLess(&key, &arr[j - 1])) {
+            while (j > 0 && relSortKeyLess(&key, &arr[j - 1])) {
                 arr[j] = arr[j - 1];
                 j--;
             }
@@ -640,7 +738,6 @@ static void sortFlatRelEdges(FlatRelEdge *arr, size_t n) {
         }
         return;
     }
-    /* Iterative quicksort with median-of-3 pivot + insertion sort cutoff (zero heap allocation!) */
     size_t loStack[64], hiStack[64];
     int sp = 0;
     loStack[0] = 0;
@@ -652,26 +749,24 @@ static void sortFlatRelEdges(FlatRelEdge *arr, size_t n) {
         while (hi - lo > 24) {
             size_t mid = lo + ((hi - lo) >> 1);
             size_t last = hi - 1;
-            if (flatRelEdgeLess(&arr[mid], &arr[lo]))   { FlatRelEdge t = arr[lo];   arr[lo]   = arr[mid];  arr[mid]  = t; }
-            if (flatRelEdgeLess(&arr[last], &arr[lo]))  { FlatRelEdge t = arr[lo];   arr[lo]   = arr[last]; arr[last] = t; }
-            if (flatRelEdgeLess(&arr[last], &arr[mid])) { FlatRelEdge t = arr[mid];  arr[mid]  = arr[last]; arr[last] = t; }
-            FlatRelEdge pivot = arr[mid];
-            /* Move pivot to hi-2 */
+            if (relSortKeyLess(&arr[mid], &arr[lo]))   { RelSortKey t = arr[lo];   arr[lo]   = arr[mid];  arr[mid]  = t; }
+            if (relSortKeyLess(&arr[last], &arr[lo]))  { RelSortKey t = arr[lo];   arr[lo]   = arr[last]; arr[last] = t; }
+            if (relSortKeyLess(&arr[last], &arr[mid])) { RelSortKey t = arr[mid];  arr[mid]  = arr[last]; arr[last] = t; }
+            RelSortKey pivot = arr[mid];
             arr[mid] = arr[hi - 2];
             arr[hi - 2] = pivot;
             size_t i = lo;
             size_t j = hi - 2;
             for (;;) {
-                while (flatRelEdgeLess(&arr[++i], &pivot)) {}
-                while (j > lo && flatRelEdgeLess(&pivot, &arr[--j])) {}
+                while (relSortKeyLess(&arr[++i], &pivot)) {}
+                while (j > lo && relSortKeyLess(&pivot, &arr[--j])) {}
                 if (i >= j) break;
-                FlatRelEdge t = arr[i]; arr[i] = arr[j]; arr[j] = t;
+                RelSortKey t = arr[i]; arr[i] = arr[j]; arr[j] = t;
             }
             arr[hi - 2] = arr[i];
             arr[i] = pivot;
             size_t leftLen = i - lo;
             size_t rightLen = hi - (i + 1);
-            /* Push larger partition first so stack depth <= log2(n) */
             if (leftLen > rightLen) {
                 if (leftLen > 1) { sp++; loStack[sp] = lo; hiStack[sp] = i; }
                 lo = i + 1;
@@ -681,9 +776,9 @@ static void sortFlatRelEdges(FlatRelEdge *arr, size_t n) {
             }
         }
         for (size_t i = lo + 1; i < hi; i++) {
-            FlatRelEdge key = arr[i];
+            RelSortKey key = arr[i];
             size_t j = i;
-            while (j > lo && flatRelEdgeLess(&key, &arr[j - 1])) {
+            while (j > lo && relSortKeyLess(&key, &arr[j - 1])) {
                 arr[j] = arr[j - 1];
                 j--;
             }
@@ -693,20 +788,11 @@ static void sortFlatRelEdges(FlatRelEdge *arr, size_t n) {
 }
 
 static size_t collectRelevantEdgesFlat(refAdjList *aL, refOrdering *ref, int64_t n,
-                                       FlatRelEdge *stackBuf, size_t stackCap,
-                                       FlatRelEdge **outPtr, bool *outHeap) {
+                                       RelSortKey *keyBuf, FlatRelEdge *outBuf) {
     const RefEdgeVec *v = &aL->vecs[convertN(aL, n)];
     const uint32_t deg = v->len;
     if (deg == 0) {
-        *outPtr = stackBuf;
-        *outHeap = false;
         return 0;
-    }
-    FlatRelEdge *buf = stackBuf;
-    bool heap = false;
-    if (deg > stackCap) {
-        buf = (FlatRelEdge *) st_malloc((size_t) deg * sizeof(FlatRelEdge));
-        heap = true;
     }
     const refEdge *d = v->data;
     const int64_t refNodeNum = ref->nodeNumber;
@@ -718,18 +804,25 @@ static size_t collectRelevantEdgesFlat(refAdjList *aL, refOrdering *ref, int64_t
         if (absTo <= refNodeNum) {
             referenceTerm *rT = nodes[absTo - 1];
             if (rT != NULL) {
-                buf[cnt].first  = rT->first;
-                buf[cnt].index  = rT->index;
-                buf[cnt].term   = rT;
-                buf[cnt].to     = to;
-                buf[cnt].weight = d[k].weight;
+                keyBuf[cnt].first   = rT->first;
+                keyBuf[cnt].index   = rT->index;
+                keyBuf[cnt].edgeIdx = k;
+                keyBuf[cnt].pad     = 0;
                 cnt++;
             }
         }
     }
-    if (cnt > 1) sortFlatRelEdges(buf, cnt);
-    *outPtr = buf;
-    *outHeap = heap;
+    if (cnt > 1) sortRelKeys(keyBuf, cnt);
+    for (size_t i = 0; i < cnt; i++) {
+        uint32_t k = keyBuf[i].edgeIdx;
+        int64_t to = d[k].to;
+        referenceTerm *rT = nodes[llabs(to) - 1];
+        outBuf[i].first  = keyBuf[i].first;
+        outBuf[i].index  = keyBuf[i].index;
+        outBuf[i].term   = rT;
+        outBuf[i].to     = to;
+        outBuf[i].weight = d[k].weight;
+    }
     return cnt;
 }
 
@@ -749,7 +842,7 @@ static inline void considerBestIP(bool *hasBest, insertPoint *best,
 static void evalInsertionPointsHalf(int64_t n,
                                     const FlatRelEdge *prevEdges, size_t nPrev,
                                     const FlatRelEdge *nextEdges, size_t nNext,
-                                    refAdjList *dAL,
+                                    refAdjList *dAL, const double *fastNextDirectW,
                                     FlatInsertPoint *prevIPs, FlatInsertPoint *nextIPs,
                                     bool *hasBest, insertPoint *best) {
     /* 1. Previous insert points (already in strictly ascending (first, index) order — zero sort!) */
@@ -772,8 +865,7 @@ static void evalInsertionPointsHalf(int64_t n,
             prevIPs[nPrevIP].adjNode = e->to;
             prevIPs[nPrevIP].edgeWeight = e->weight;
             prevIPs[nPrevIP].score = f;
-            prevIPs[nPrevIP].previous = true;
-            prevIPs[nPrevIP].equivalentInsertPoints = eqIP;
+            prevIPs[nPrevIP].equivalentInsertPoints = (uint8_t)eqIP;
             nPrevIP++;
             considerBestIP(hasBest, best, n, e->to, true, f, eqIP);
         }
@@ -799,8 +891,7 @@ static void evalInsertionPointsHalf(int64_t n,
             nextIPs[nNextIP].adjNode = e->to;
             nextIPs[nNextIP].edgeWeight = e->weight;
             nextIPs[nNextIP].score = f;
-            nextIPs[nNextIP].previous = false;
-            nextIPs[nNextIP].equivalentInsertPoints = eqIP;
+            nextIPs[nNextIP].equivalentInsertPoints = (uint8_t)eqIP;
             nNextIP++;
         }
     }
@@ -811,7 +902,7 @@ static void evalInsertionPointsHalf(int64_t n,
     }
     for (size_t i = 0; i < nNextIP; i++) {
         considerBestIP(hasBest, best, n, nextIPs[i].adjNode, false,
-                       nextIPs[i].score, nextIPs[i].equivalentInsertPoints);
+                       nextIPs[i].score, (bool)nextIPs[i].equivalentInsertPoints);
     }
 
     /* 3. Two-pointer merge of ascending prevIPs & nextIPs (exact match to original lines 618-667) */
@@ -843,8 +934,14 @@ static void evalInsertionPointsHalf(int64_t n,
                 if (eqIP) {
                     assert(iPP->term->nTerm != NULL);
                     assert(iPN->term->pTerm != NULL);
-                    double eWL = refAdjList_getWeight(dAL, iPP->adjNode, iPP->term->nTerm->node);
-                    double eWR = refAdjList_getWeight(dAL, -iPN->term->pTerm->node, iPN->adjNode);
+                    double eWL, eWR;
+                    if (fastNextDirectW != NULL) {
+                        eWL = fastNextDirectW[llabs(iPP->term->node) - 1];
+                        eWR = fastNextDirectW[llabs(iPN->term->pTerm->node) - 1];
+                    } else {
+                        eWL = refAdjList_getWeight(dAL, iPP->adjNode, iPP->term->nTerm->node);
+                        eWR = refAdjList_getWeight(dAL, -iPN->term->pTerm->node, iPN->adjNode);
+                    }
                     if (eWL == 0) {
                         left = eWR > 0 || nWL > nWR;
                     } else {
@@ -868,34 +965,48 @@ static void evalInsertionPointsHalf(int64_t n,
 
 static bool getABestInsertNodeFlat(int64_t n, refAdjList *aL, refAdjList *dAL, refOrdering *ref, insertPoint *outBest) {
     assert(!reference_inGraph(ref, n));
+    const uint32_t degP = aL->vecs[convertN(aL, n)].len;
+    const uint32_t degN = aL->vecs[convertN(aL, -n)].len;
+    if (degP == 0 && degN == 0) {
+        return false;
+    }
+    const size_t maxDeg = (size_t)(degP > degN ? degP : degN);
+    RelSortKey keyStack[256];
     FlatRelEdge prevStack[256], nextStack[256];
-    FlatRelEdge *prevEdges = NULL, *nextEdges = NULL;
-    bool prevHeap = false, nextHeap = false;
-    size_t nPrev = collectRelevantEdgesFlat(aL, ref, n, prevStack, 256, &prevEdges, &prevHeap);
-    size_t nNext = collectRelevantEdgesFlat(aL, ref, -n, nextStack, 256, &nextEdges, &nextHeap);
+    FlatInsertPoint ipStackA[256], ipStackB[256];
+    RelSortKey *keyBuf = keyStack;
+    FlatRelEdge *prevEdges = prevStack, *nextEdges = nextStack;
+    FlatInsertPoint *ipA = ipStackA, *ipB = ipStackB;
+    if (maxDeg > 256) {
+        const size_t bytesKey  = ((maxDeg * sizeof(RelSortKey)) + 63u) & ~(size_t)63u;
+        const size_t bytesEdge = ((maxDeg * sizeof(FlatRelEdge)) + 63u) & ~(size_t)63u;
+        const size_t bytesIP   = ((maxDeg * sizeof(FlatInsertPoint)) + 63u) & ~(size_t)63u;
+        const size_t totalNeed = bytesKey + 2 * bytesEdge + 2 * bytesIP;
+        if (totalNeed > ref->scratchBytes) {
+            size_t nc = ref->scratchBytes ? ref->scratchBytes * 2 : 65536u;
+            while (nc < totalNeed) nc *= 2;
+            free(ref->scratchBuf);
+            ref->scratchBuf = st_malloc(nc);
+            ref->scratchBytes = nc;
+        }
+        char *p = (char *)ref->scratchBuf;
+        keyBuf    = (RelSortKey *)p;      p += bytesKey;
+        prevEdges = (FlatRelEdge *)p;     p += bytesEdge;
+        nextEdges = (FlatRelEdge *)p;     p += bytesEdge;
+        ipA       = (FlatInsertPoint *)p; p += bytesIP;
+        ipB       = (FlatInsertPoint *)p;
+    }
+
+    size_t nPrev = collectRelevantEdgesFlat(aL, ref, n, keyBuf, prevEdges);
+    size_t nNext = collectRelevantEdgesFlat(aL, ref, -n, keyBuf, nextEdges);
     if (nPrev == 0 && nNext == 0) {
-        if (prevHeap) free(prevEdges);
-        if (nextHeap) free(nextEdges);
         return false;
     }
 
-    size_t maxSide = nPrev > nNext ? nPrev : nNext;
-    FlatInsertPoint ipStackA[256], ipStackB[256];
-    FlatInsertPoint *ipA = ipStackA, *ipB = ipStackB;
-    bool ipHeap = false;
-    if (maxSide > 256) {
-        ipA = (FlatInsertPoint *) st_malloc(maxSide * sizeof(FlatInsertPoint));
-        ipB = (FlatInsertPoint *) st_malloc(maxSide * sizeof(FlatInsertPoint));
-        ipHeap = true;
-    }
-
+    const double *fastDW = (ref->activeDAL == dAL && ref->directWeightsValid) ? ref->nextDirectW : NULL;
     bool hasBest = false;
-    evalInsertionPointsHalf(n, prevEdges, nPrev, nextEdges, nNext, dAL, ipA, ipB, &hasBest, outBest);
-    evalInsertionPointsHalf(-n, nextEdges, nNext, prevEdges, nPrev, dAL, ipA, ipB, &hasBest, outBest);
-
-    if (ipHeap) { free(ipA); free(ipB); }
-    if (prevHeap) free(prevEdges);
-    if (nextHeap) free(nextEdges);
+    evalInsertionPointsHalf(n, prevEdges, nPrev, nextEdges, nNext, dAL, fastDW, ipA, ipB, &hasBest, outBest);
+    evalInsertionPointsHalf(-n, nextEdges, nNext, prevEdges, nPrev, dAL, fastDW, ipA, ipB, &hasBest, outBest);
     return hasBest;
 }
 
@@ -1117,6 +1228,7 @@ static void connectedNodes_popBestInsertFlat(connectedNodes *cN, refAdjList *aL,
 
 void makeReferenceGreedily2(refAdjList *aL, refAdjList *dAL, refOrdering *ref, double wiggle) {
     assert(reference_getIntervalNumber(ref) > 0 || refAdjList_getNodeNumber(aL) == 0);
+    reference_bindDirectWeights(ref, dAL);
     connectedNodes *cN = connectedNodes_construct(aL, ref);
     //Iterate over the nodes to check any nodes that are not in the reference
     int64_t i = 0;
@@ -1138,12 +1250,15 @@ void makeReferenceGreedily2(refAdjList *aL, refAdjList *dAL, refOrdering *ref, d
     st_logDebug("We added %" PRIi64 " unconnected nodes to the reference of %" PRIi64 " nodes\n", i, refAdjList_getNodeNumber(aL));
     st_logDebug("We had %" PRIi64 " connected node misses of %" PRIi64 " nodes\n", cN->misses, refAdjList_getNodeNumber(aL));
     connectedNodes_destruct(cN);
+    ref->activeDAL = NULL;
 }
 
 void updateReferenceGreedily(refAdjList *aL, refAdjList *dAL, refOrdering *ref, int64_t permutations) {
+    reference_bindDirectWeights(ref, dAL);
+    const int64_t numNodes = refAdjList_getNodeNumber(aL);
     for (int64_t i = 0; i < permutations; i++) {
-        for (int64_t j = 1; j <= refAdjList_getNodeNumber(aL); j++) {
-            int64_t n = st_randomInt(1, refAdjList_getNodeNumber(aL) + 1);
+        for (int64_t j = 1; j <= numNodes; j++) {
+            int64_t n = st_randomInt(1, numNodes + 1);
             assert(reference_inGraph(ref, n));
             reference_removeNode(ref, n);
             if (!reference_inGraph(ref, n)) {
@@ -1152,15 +1267,19 @@ void updateReferenceGreedily(refAdjList *aL, refAdjList *dAL, refOrdering *ref, 
             }
         }
     }
+    ref->activeDAL = NULL;
 }
 
 static bool nudge(int64_t n, refAdjList *dAL, refAdjList *aL, refOrdering *ref, int64_t maxNudge) {
+    const double *fastDW = (ref->activeDAL == dAL && ref->directWeightsValid) ? ref->nextDirectW : NULL;
     //Setup the best insertion spot
     int64_t bestInsert = INT64_MAX;
     int64_t k = reference_getPrevious(ref, n);
     int64_t m = reference_getNext(ref, n);
     assert(k != INT64_MAX && m != INT64_MAX);
-    double existingAdjacency1 = refAdjList_getWeight(dAL, -k, n) + refAdjList_getWeight(dAL, -n, m);
+    double existingAdjacency1 = (fastDW != NULL)
+        ? (fastDW[llabs(k) - 1] + fastDW[llabs(n) - 1])
+        : (refAdjList_getWeight(dAL, -k, n) + refAdjList_getWeight(dAL, -n, m));
     double newAdjacency1 = refAdjList_getWeight(dAL, -k, m);
     double bestScore = existingAdjacency1 - newAdjacency1;
 
@@ -1169,7 +1288,7 @@ static bool nudge(int64_t n, refAdjList *dAL, refAdjList *aL, refOrdering *ref, 
     k = reference_getPrevious(ref, m);
     int64_t i = 0;
     while (k != INT64_MAX && refAdjList_getWeight(aL, -m, n) == 0 && i < maxNudge) { //There is a legitimate place to insert, and we are not contradicting any existing weights.
-        double existingAdjacency2 = refAdjList_getWeight(dAL, -k, m); //Existing weight at insert point
+        double existingAdjacency2 = (fastDW != NULL) ? fastDW[llabs(k) - 1] : refAdjList_getWeight(dAL, -k, m);
         double newAdjacency2 = refAdjList_getWeight(dAL, -k, n) + refAdjList_getWeight(dAL, -n, m);
         double newScore = newAdjacency2 - existingAdjacency2;
         if (newScore > bestScore) {
@@ -1186,7 +1305,7 @@ static bool nudge(int64_t n, refAdjList *dAL, refAdjList *aL, refOrdering *ref, 
     m = reference_getNext(ref, k);
     i = 0;
     while (m != INT64_MAX && refAdjList_getWeight(aL, -n, k) == 0 && i < maxNudge) { //There is a legitimate place to insert, and we are not contradicting any existing weights.
-        double existingAdjacency2 = refAdjList_getWeight(dAL, -k, m); //Existing weight at insert point
+        double existingAdjacency2 = (fastDW != NULL) ? fastDW[llabs(k) - 1] : refAdjList_getWeight(dAL, -k, m);
         double newAdjacency2 = refAdjList_getWeight(dAL, -k, n) + refAdjList_getWeight(dAL, -n, m);
         double newScore = newAdjacency2 - existingAdjacency2;
         if (newScore > bestScore) {
@@ -1207,6 +1326,7 @@ static bool nudge(int64_t n, refAdjList *dAL, refAdjList *aL, refOrdering *ref, 
 }
 
 void nudgeGreedily(refAdjList *dAL, refAdjList *aL, refOrdering *ref, int64_t permutations, int64_t maxNudge) {
+    reference_bindDirectWeights(ref, dAL);
     for (int64_t i = 0; i < permutations; i++) {
         bool madeNudge = 0;
         for (int64_t j = 0; j < reference_getIntervalNumber(ref); j++) {
@@ -1223,6 +1343,7 @@ void nudgeGreedily(refAdjList *dAL, refAdjList *aL, refOrdering *ref, int64_t pe
             break;
         }
     }
+    ref->activeDAL = NULL;
 }
 
 static long double getSumOfConsistentAdjacenciesScore(int64_t n, refAdjList *aL, refOrdering *ref) {

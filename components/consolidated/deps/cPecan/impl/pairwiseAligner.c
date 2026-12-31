@@ -785,6 +785,12 @@ static void diagonalCalculationExpectations(StateMachine *sM, int64_t xay, DpMat
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
 #define PAIR_HMM_X86_AVX512
 #endif
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_SVE)
+#define PAIR_HMM_ARM_SVE
+#include <arm_sve.h>
+#if defined(__ARM_FEATURE_SVE2)
+#define PAIR_HMM_ARM_SVE2
+#endif
 #endif
 
 #define PAIR_HMM_MAX_STATES 5
@@ -1197,9 +1203,23 @@ static double fastDiagonal_rescale(double *restrict cells, int64_t n, double max
         return 0.0;
     }
     double r = 1.0 / max;
+#if defined(PAIR_HMM_ARM_SVE)
+    const svbool_t pg64 = svptrue_b64();
+    const int64_t vl = (int64_t)svcntd();
+    const svfloat64_t vr = svdup_n_f64(r);
+    int64_t i = 0;
+    for (; i + vl <= n; i += vl) {
+        svst1_f64(pg64, cells + i, svmul_f64_x(pg64, svld1_f64(pg64, cells + i), vr));
+    }
+    if (i < n) {
+        svbool_t pg = svwhilelt_b64(i, n);
+        svst1_f64(pg, cells + i, svmul_f64_x(pg, svld1_f64(pg, cells + i), vr));
+    }
+#else
     for (int64_t i = 0; i < n; i++) {
         cells[i] *= r;
     }
+#endif
     return log(max);
 }
 
@@ -1209,6 +1229,37 @@ static double fastDiagonal_rescale(double *restrict cells, int64_t n, double max
  * transitions a state lacks cost nothing.  The terms are summed in order, as the separate passes
  * this replaced did.
  */
+#if defined(PAIR_HMM_ARM_SVE)
+/* 2x unrolled 512-bit SVE/SVE2 loop matching exact GCC-x86 & BiSheng FMA contraction order:
+ * t1*i1 + t0*i0 + t2*i2 + t3*i3 + t4*i4 (preserves 100% IEEE-754 bit-exactness with Mode 1A golden). */
+#define FAST_SUM_SVE_LOOP(EVAL_V) do { \
+    const svbool_t pg64 = svptrue_b64(); \
+    const int64_t vl = (int64_t)svcntd(); \
+    svfloat64_t vmax0 = svdup_n_f64(0.0); \
+    svfloat64_t vmax1 = svdup_n_f64(0.0); \
+    int64_t i = 0; \
+    for (; i + 2 * vl <= n; i += 2 * vl) { \
+        svbool_t pg = pg64; \
+        int64_t idx = i; \
+        svfloat64_t va = (EVAL_V); \
+        svst1_f64(pg64, out + idx, va); \
+        vmax0 = svmaxnm_f64_x(pg64, vmax0, va); \
+        idx = i + vl; \
+        svfloat64_t vb = (EVAL_V); \
+        svst1_f64(pg64, out + idx, vb); \
+        vmax1 = svmaxnm_f64_x(pg64, vmax1, vb); \
+    } \
+    svfloat64_t vmax = svmaxnm_f64_x(pg64, vmax0, vmax1); \
+    for (; i < n; i += vl) { \
+        svbool_t pg = svwhilelt_b64(i, n); \
+        int64_t idx = i; \
+        svfloat64_t v = (EVAL_V); \
+        svst1_f64(pg, out + idx, v); \
+        vmax = svmaxnm_f64_m(pg, vmax, v); \
+    } \
+    return svmaxnmv_f64(pg64, vmax); \
+} while (0)
+#else
 #define FAST_SUM_LOOP(EXPR) \
     _Pragma("omp simd reduction(max:max)") \
     for (int64_t i = 0; i < n; i++) { \
@@ -1216,15 +1267,57 @@ static double fastDiagonal_rescale(double *restrict cells, int64_t n, double max
         out[i] = v; \
         max = v > max ? v : max; \
     }
+#endif
 
 static double fastSum(double *restrict out, const double *restrict em, const double *const *in, const double *t,
                       int64_t terms, int64_t n) {
-    double max = 0.0;
+    if (n <= 0) {
+        return 0.0;
+    }
     const double *restrict i0 = terms > 0 ? in[0] : NULL, *restrict i1 = terms > 1 ? in[1] : NULL;
     const double *restrict i2 = terms > 2 ? in[2] : NULL, *restrict i3 = terms > 3 ? in[3] : NULL;
     const double *restrict i4 = terms > 4 ? in[4] : NULL;
     double t0 = terms > 0 ? t[0] : 0, t1 = terms > 1 ? t[1] : 0, t2 = terms > 2 ? t[2] : 0;
     double t3 = terms > 3 ? t[3] : 0, t4 = terms > 4 ? t[4] : 0;
+#if defined(PAIR_HMM_ARM_SVE)
+    if (terms <= 0) {
+        memset(out, 0, (size_t)n * sizeof(double));
+        return 0.0;
+    }
+    const svfloat64_t vt0 = svdup_n_f64(t0);
+    const svfloat64_t vt1 = svdup_n_f64(t1);
+    const svfloat64_t vt2 = svdup_n_f64(t2);
+    const svfloat64_t vt3 = svdup_n_f64(t3);
+    const svfloat64_t vt4 = svdup_n_f64(t4);
+    #define FAST_SVE_T1 svmul_f64_x(pg, vt0, svld1_f64(pg, i0 + idx))
+    #define FAST_SVE_T2 svmla_f64_x(pg, svmul_f64_x(pg, vt1, svld1_f64(pg, i1 + idx)), vt0, svld1_f64(pg, i0 + idx))
+    #define FAST_SVE_T3 svmla_f64_x(pg, FAST_SVE_T2, vt2, svld1_f64(pg, i2 + idx))
+    #define FAST_SVE_T4 svmla_f64_x(pg, FAST_SVE_T3, vt3, svld1_f64(pg, i3 + idx))
+    #define FAST_SVE_T5 svmla_f64_x(pg, FAST_SVE_T4, vt4, svld1_f64(pg, i4 + idx))
+    if (em != NULL) {
+        switch (terms) {
+            case 1: FAST_SUM_SVE_LOOP(svmul_f64_x(pg, svld1_f64(pg, em + idx), FAST_SVE_T1));
+            case 2: FAST_SUM_SVE_LOOP(svmul_f64_x(pg, svld1_f64(pg, em + idx), FAST_SVE_T2));
+            case 3: FAST_SUM_SVE_LOOP(svmul_f64_x(pg, svld1_f64(pg, em + idx), FAST_SVE_T3));
+            case 4: FAST_SUM_SVE_LOOP(svmul_f64_x(pg, svld1_f64(pg, em + idx), FAST_SVE_T4));
+            default: FAST_SUM_SVE_LOOP(svmul_f64_x(pg, svld1_f64(pg, em + idx), FAST_SVE_T5));
+        }
+    } else {
+        switch (terms) {
+            case 1: FAST_SUM_SVE_LOOP(FAST_SVE_T1);
+            case 2: FAST_SUM_SVE_LOOP(FAST_SVE_T2);
+            case 3: FAST_SUM_SVE_LOOP(FAST_SVE_T3);
+            case 4: FAST_SUM_SVE_LOOP(FAST_SVE_T4);
+            default: FAST_SUM_SVE_LOOP(FAST_SVE_T5);
+        }
+    }
+    #undef FAST_SVE_T1
+    #undef FAST_SVE_T2
+    #undef FAST_SVE_T3
+    #undef FAST_SVE_T4
+    #undef FAST_SVE_T5
+#else
+    double max = 0.0;
     if (em != NULL) {
         switch (terms) {
             case 0: FAST_SUM_LOOP(0.0); break;
@@ -1245,6 +1338,7 @@ static double fastSum(double *restrict out, const double *restrict em, const dou
         }
     }
     return max;
+#endif
 }
 
 static inline void fastZero(double *restrict out, int64_t n) {
@@ -1308,6 +1402,17 @@ static void fastDiagonal_emissions(PairHmm *hmm, int64_t type, FastSymbols *symb
             __mmask8 mAmb = (__mmask8)_mm_cmpeq_epi8_mask(v8, vN);
             _mm512_storeu_pd(e + i, _mm512_mask_blend_pd(mAmb, vOrd, vAmb));
         }
+#elif defined(PAIR_HMM_ARM_SVE)
+        const int64_t vl = (int64_t)svcntd();
+        const svfloat64_t vOrd = svdup_n_f64(ordinary);
+        const svfloat64_t vAmb = svdup_n_f64(ambiguous);
+        for (; i < n; i += vl) {
+            svbool_t pg = svwhilelt_b64(i, n);
+            svuint64_t vc = svld1ub_u64(pg, codes + i);
+            svbool_t pAmb = svcmpeq_n_u64(pg, vc, (uint64_t)SYMBOL_NUMBER_NO_N);
+            svst1_f64(pg, e + i, svsel_f64(pAmb, vAmb, vOrd));
+        }
+        return;
 #endif
         #pragma omp simd
         for (int64_t j = i; j < n; j++) {
@@ -1316,6 +1421,58 @@ static void fastDiagonal_emissions(PairHmm *hmm, int64_t type, FastSymbols *symb
         return;
     }
 
+#if defined(PAIR_HMM_ARM_SVE2)
+    if (type == PAIR_HMM_MATCH && SYMBOL_NUMBER == 5 && svcntd() == 8u) {
+        /* All 25 entries of hmm->eMatch fit inside 4 Z registers: 2x svtbl2_f64, zero cache gathers! */
+        const svbool_t pg64 = svptrue_b64();
+        const svfloat64_t vScale = svdup_n_f64(scale);
+        const svfloat64x2_t vTabLo = svcreate2_f64(
+            svld1_f64(pg64, hmm->eMatch + 0),
+            svld1_f64(pg64, hmm->eMatch + 8));
+        const svfloat64x2_t vTabHi = svcreate2_f64(
+            svld1_f64(pg64, hmm->eMatch + 16),
+            svdup_n_f64(hmm->eMatch[24]));
+        for (; i < n; i += 8) {
+            svbool_t pg = svwhilelt_b64(i, n);
+            svuint64_t vx = svld1ub_u64(pg, cX + i);
+            svuint64_t vy = svld1ub_u64(pg, cY + i);
+            svuint64_t vIdx = svadd_u64_x(pg, svadd_u64_x(pg, svlsl_n_u64_x(pg, vx, 2), vx), vy);
+            svfloat64_t vLo = svtbl2_f64(vTabLo, vIdx);
+            svfloat64_t vHi = svtbl2_f64(vTabHi, svsub_n_u64_x(pg, vIdx, 16u));
+            svbool_t pHi = svcmpge_n_u64(pg, vIdx, 16u);
+            svfloat64_t vEm = svsel_f64(pHi, vHi, vLo);
+            svst1_f64(pg, e + i, svmul_f64_x(pg, vEm, vScale));
+        }
+        return;
+    }
+#endif
+#if defined(PAIR_HMM_ARM_SVE)
+    if ((type == PAIR_HMM_GAP_X || type == PAIR_HMM_GAP_Y) && svcntd() >= (uint64_t)SYMBOL_NUMBER) {
+        const int64_t vl = (int64_t)svcntd();
+        const uint8_t *restrict codes = (type == PAIR_HMM_GAP_X) ? cX : cY;
+        const double *gap = (type == PAIR_HMM_GAP_X) ? hmm->eGapX : hmm->eGapY;
+        const svfloat64_t vTab = svld1_f64(svwhilelt_b64((int64_t)0, (int64_t)SYMBOL_NUMBER), gap);
+        for (; i < n; i += vl) {
+            svbool_t pg = svwhilelt_b64(i, n);
+            svuint64_t vc = svld1ub_u64(pg, codes + i);
+            svst1_f64(pg, e + i, svtbl_f64(vTab, vc));
+        }
+        return;
+    }
+    if (type == PAIR_HMM_MATCH) {
+        const int64_t vl = (int64_t)svcntd();
+        const svfloat64_t vScale = svdup_n_f64(scale);
+        for (; i < n; i += vl) {
+            svbool_t pg = svwhilelt_b64(i, n);
+            svuint64_t vx = svld1ub_u64(pg, cX + i);
+            svuint64_t vy = svld1ub_u64(pg, cY + i);
+            svuint64_t vIdx = svadd_u64_x(pg, svmul_n_u64_x(pg, vx, (uint64_t)SYMBOL_NUMBER), vy);
+            svfloat64_t vEm = svld1_gather_u64index_f64(pg, hmm->eMatch, vIdx);
+            svst1_f64(pg, e + i, svmul_f64_x(pg, vEm, vScale));
+        }
+        return;
+    }
+#endif
 #if defined(PAIR_HMM_X86_AVX512)
     if (type == PAIR_HMM_MATCH && SYMBOL_NUMBER == 5) {
         /* All 25 entries of hmm->eMatch fit inside 4 ZMM registers: 2-cycle vpermt2pd, zero cache gathers! */
@@ -1447,10 +1604,25 @@ static void fastBackwardDiagonal(PairHmm *hmm, int64_t xay, FastDiagonal *cur, d
                 double *restrict out = ws + lo;
                 const double *restrict e = em + lo;
                 int64_t span = hi - lo;
+#if defined(PAIR_HMM_ARM_SVE)
+                {
+                    const svbool_t pg64 = svptrue_b64();
+                    const int64_t vl = (int64_t)svcntd();
+                    int64_t i = 0;
+                    for (; i + vl <= span; i += vl) {
+                        svst1_f64(pg64, out + i, svmul_f64_x(pg64, svld1_f64(pg64, e + i), svld1_f64(pg64, in + i)));
+                    }
+                    if (i < span) {
+                        svbool_t pg = svwhilelt_b64(i, span);
+                        svst1_f64(pg, out + i, svmul_f64_x(pg, svld1_f64(pg, e + i), svld1_f64(pg, in + i)));
+                    }
+                }
+#else
                 #pragma omp simd
                 for (int64_t i = 0; i < span; i++) {
                     out[i] = e[i] * in[i];
                 }
+#endif
             }
         }
     }
@@ -1527,6 +1699,25 @@ static void fastPosteriors(StateMachine *sM, int64_t xay, FastDiagonal *fd, cons
                         int64_t idx = i + lane;
                         double fb = f[idx] * b[idx];
                         addPosteriorProb(x0 + idx, y0 - idx, direct ? fb * norm : exp(log(fb) + logNorm), lists[k], p);
+                    }
+                }
+            }
+        }
+#elif defined(PAIR_HMM_ARM_SVE)
+        if (!everyCell) {
+            const int64_t vl = (int64_t)svcntd();
+            const svfloat64_t vThresh = svdup_n_f64(fbThreshold);
+            for (; i < hi; i += vl) {
+                svbool_t pg = svwhilelt_b64(i, hi);
+                svfloat64_t vfb = svmul_f64_x(pg, svld1_f64(pg, f + i), svld1_f64(pg, b + i));
+                svbool_t pHit = svand_b_z(pg, svcmpge_f64(pg, vfb, vThresh), svcmpgt_n_f64(pg, vfb, 0.0));
+                if (__builtin_expect(svptest_any(pg, pHit), 0)) {
+                    int64_t end = (i + vl < hi) ? (i + vl) : hi;
+                    for (int64_t idx = i; idx < end; idx++) {
+                        double fb = f[idx] * b[idx];
+                        if (fb >= fbThreshold && fb > 0.0) {
+                            addPosteriorProb(x0 + idx, y0 - idx, direct ? fb * norm : exp(log(fb) + logNorm), lists[k], p);
+                        }
                     }
                 }
             }

@@ -1,7 +1,9 @@
 #include "chal_format.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cstring>
 #include <deque>
 #include <fcntl.h>
 #include <fstream>
@@ -131,61 +133,251 @@ inline std::string parseTokenStripQuotes(const char *&p, const char *end) {
     return std::string(s, len);
 }
 
-std::vector<C2hSeqBlock> parseC2hFast(const char *data, size_t size) {
-    std::vector<C2hSeqBlock> blocks;
-    const char *p = data;
-    const char *end = data + size;
-    bool curIsBottom = false;
+std::vector<C2hSeqBlock> parseC2hFast(const char *data, size_t size, int numThreads) {
+    if (size < (4ULL << 20) || numThreads <= 1) {
+        std::vector<C2hSeqBlock> blocks;
+        const char *p = data;
+        const char *end = data + size;
+        bool curIsBottom = false;
 
-    while (true) {
-        skipWs(p, end);
-        if (p >= end) {
-            break;
+        while (true) {
+            skipWs(p, end);
+            if (p >= end) {
+                break;
+            }
+            char rec = *p++;
+            if (rec == 's' && (p == end || static_cast<unsigned char>(*p) <= ' ')) {
+                C2hSeqBlock blk;
+                blk.event = parseTokenStripQuotes(p, end);
+                blk.seqName = parseTokenStripQuotes(p, end);
+                int64_t bFlag = parseInt64Fast(p, end);
+                blk.isBottom = (bFlag != 0);
+                curIsBottom = blk.isBottom;
+                blocks.push_back(std::move(blk));
+            } else if (rec == 'a' && (p == end || static_cast<unsigned char>(*p) <= ' ')) {
+                if (blocks.empty()) {
+                    throw chal_exception("Invalid .c2h: 'a' record before any 's' record");
+                }
+                C2hSeqBlock &blk = blocks.back();
+                if (curIsBottom) {
+                    RawBotSeg bs;
+                    bs.name = parseInt64Fast(p, end);
+                    bs.start = parseInt64Fast(p, end);
+                    bs.length = static_cast<hal_size_t>(parseInt64Fast(p, end));
+                    blk.totalLength += bs.length;
+                    blk.botSegs.push_back(bs);
+                } else {
+                    RawTopSeg ts;
+                    ts.start = parseInt64Fast(p, end);
+                    ts.length = static_cast<hal_size_t>(parseInt64Fast(p, end));
+                    blk.totalLength += ts.length;
+                    skipWs(p, end);
+                    if (p < end && (*p >= '0' && *p <= '9')) {
+                        ts.parentName = parseInt64Fast(p, end);
+                        int64_t orient = parseInt64Fast(p, end);
+                        ts.hasParent = 1;
+                        ts.reversed = (orient == 0) ? 1 : 0;
+                    } else {
+                        // Exact match to cactusHalTopSegment.h lines 53-57:
+                        // insertion without parent sets _reversed = true!
+                        ts.parentName = -1;
+                        ts.hasParent = 0;
+                        ts.reversed = 1;
+                    }
+                    blk.topSegs.push_back(ts);
+                }
+            } else {
+                throw chal_exception(std::string("Expected 's' or 'a' token in .c2h, got '") + rec + "'");
+            }
         }
-        char rec = *p++;
-        if (rec == 's' && (p == end || static_cast<unsigned char>(*p) <= ' ')) {
-            C2hSeqBlock blk;
-            blk.event = parseTokenStripQuotes(p, end);
-            blk.seqName = parseTokenStripQuotes(p, end);
-            int64_t bFlag = parseInt64Fast(p, end);
-            blk.isBottom = (bFlag != 0);
-            curIsBottom = blk.isBottom;
-            blocks.push_back(std::move(blk));
-        } else if (rec == 'a' && (p == end || static_cast<unsigned char>(*p) <= ' ')) {
+        return blocks;
+    }
+
+    // Parallel byte-equal newline-aligned .c2h parsing (100% deterministic & identical block/seg order).
+    const size_t nChunks = std::min<size_t>(static_cast<size_t>(numThreads),
+                                            std::max<size_t>(1u, size / (2ULL << 20)));
+    std::vector<size_t> bounds(nChunks + 1u, 0);
+    bounds[0] = 0;
+    bounds[nChunks] = size;
+    for (size_t c = 1; c < nChunks; ++c) {
+        size_t pos = (size / nChunks) * c;
+        if (pos < bounds[c - 1]) pos = bounds[c - 1];
+        if (pos < size) {
+            const void *nl = std::memchr(data + pos, '\n', size - pos);
+            pos = nl ? static_cast<size_t>((static_cast<const char *>(nl) - data) + 1) : size;
+        }
+        bounds[c] = pos;
+    }
+
+    // Pass 1: find last 's' record header inside each chunk to propagate isBottom state in O(nChunks).
+    std::vector<uint8_t> chunkHasS(nChunks, 0);
+    std::vector<uint8_t> chunkLastBottom(nChunks, 0);
+    std::vector<std::string> chunkErr(nChunks);
+    const char *fileEnd = data + size;
+
+#pragma omp parallel for num_threads(static_cast<int>(nChunks)) schedule(static, 1)
+    for (size_t c = 0; c < nChunks; ++c) {
+        try {
+            const size_t b = bounds[c];
+            size_t cur = bounds[c + 1];
+            while (cur > b) {
+                size_t lineStart = b;
+                if (cur > b + 1) {
+                    const char *p = data + (cur - 1);
+                    while (p > data + b && *(p - 1) != '\n') --p;
+                    lineStart = static_cast<size_t>(p - data);
+                }
+                const char *lp = data + lineStart;
+                const char *lend = data + cur;
+                while (lp < lend && (*lp == ' ' || *lp == '\t' || *lp == '\r')) ++lp;
+                if (lp < lend && *lp == 's' && (lp + 1 == lend || static_cast<unsigned char>(lp[1]) <= ' ')) {
+                    ++lp;
+                    (void)parseTokenStripQuotes(lp, fileEnd);
+                    (void)parseTokenStripQuotes(lp, fileEnd);
+                    int64_t bFlag = parseInt64Fast(lp, fileEnd);
+                    chunkHasS[c] = 1;
+                    chunkLastBottom[c] = (bFlag != 0) ? 1 : 0;
+                    break;
+                }
+                if (lineStart == b) break;
+                cur = lineStart;
+            }
+        } catch (const std::exception &e) {
+            chunkErr[c] = e.what();
+        }
+    }
+    for (size_t c = 0; c < nChunks; ++c) {
+        if (!chunkErr[c].empty()) throw chal_exception(chunkErr[c]);
+    }
+
+    std::vector<uint8_t> initBottom(nChunks, 0);
+    std::vector<uint8_t> hasPriorBlock(nChunks, 0);
+    for (size_t c = 1; c < nChunks; ++c) {
+        hasPriorBlock[c] = (hasPriorBlock[c - 1] || chunkHasS[c - 1]) ? 1 : 0;
+        initBottom[c] = chunkHasS[c - 1] ? chunkLastBottom[c - 1] : initBottom[c - 1];
+    }
+
+    struct ChunkParseOut {
+        std::vector<RawBotSeg> leadBot;
+        std::vector<RawTopSeg> leadTop;
+        hal_size_t leadLen = 0;
+        std::vector<C2hSeqBlock> localBlocks;
+    };
+    std::vector<ChunkParseOut> chunkOut(nChunks);
+
+    // Pass 2: parse all byte chunks independently in parallel across all cores!
+#pragma omp parallel for num_threads(static_cast<int>(nChunks)) schedule(static, 1)
+    for (size_t c = 0; c < nChunks; ++c) {
+        try {
+            const char *p = data + bounds[c];
+            const char *end = data + bounds[c + 1];
+            bool curIsBottom = (initBottom[c] != 0);
+            bool seenLocalS = false;
+            ChunkParseOut &co = chunkOut[c];
+
+            while (true) {
+                skipWs(p, end);
+                if (p >= end) break;
+                char rec = *p++;
+                if (rec == 's' && (p == end || static_cast<unsigned char>(*p) <= ' ')) {
+                    C2hSeqBlock blk;
+                    blk.event = parseTokenStripQuotes(p, end);
+                    blk.seqName = parseTokenStripQuotes(p, end);
+                    int64_t bFlag = parseInt64Fast(p, end);
+                    blk.isBottom = (bFlag != 0);
+                    curIsBottom = blk.isBottom;
+                    seenLocalS = true;
+                    co.localBlocks.push_back(std::move(blk));
+                } else if (rec == 'a' && (p == end || static_cast<unsigned char>(*p) <= ' ')) {
+                    if (!seenLocalS && !hasPriorBlock[c]) {
+                        throw chal_exception("Invalid .c2h: 'a' record before any 's' record");
+                    }
+                    if (curIsBottom) {
+                        RawBotSeg bs;
+                        bs.name = parseInt64Fast(p, end);
+                        bs.start = parseInt64Fast(p, end);
+                        bs.length = static_cast<hal_size_t>(parseInt64Fast(p, end));
+                        if (!seenLocalS) {
+                            co.leadLen += bs.length;
+                            co.leadBot.push_back(bs);
+                        } else {
+                            C2hSeqBlock &blk = co.localBlocks.back();
+                            blk.totalLength += bs.length;
+                            blk.botSegs.push_back(bs);
+                        }
+                    } else {
+                        RawTopSeg ts;
+                        ts.start = parseInt64Fast(p, end);
+                        ts.length = static_cast<hal_size_t>(parseInt64Fast(p, end));
+                        skipWs(p, end);
+                        if (p < end && (*p >= '0' && *p <= '9')) {
+                            ts.parentName = parseInt64Fast(p, end);
+                            int64_t orient = parseInt64Fast(p, end);
+                            ts.hasParent = 1;
+                            ts.reversed = (orient == 0) ? 1 : 0;
+                        } else {
+                            ts.parentName = -1;
+                            ts.hasParent = 0;
+                            ts.reversed = 1;
+                        }
+                        if (!seenLocalS) {
+                            co.leadLen += ts.length;
+                            co.leadTop.push_back(ts);
+                        } else {
+                            C2hSeqBlock &blk = co.localBlocks.back();
+                            blk.totalLength += ts.length;
+                            blk.topSegs.push_back(ts);
+                        }
+                    }
+                } else {
+                    throw chal_exception(std::string("Expected 's' or 'a' token in .c2h, got '") + rec + "'");
+                }
+            }
+        } catch (const std::exception &e) {
+            chunkErr[c] = e.what();
+        }
+    }
+    for (size_t c = 0; c < nChunks; ++c) {
+        if (!chunkErr[c].empty()) throw chal_exception(chunkErr[c]);
+    }
+
+    // Pass 3: deterministic merge with exact single-allocation reserve for split macrochromosomes.
+    size_t totalBlks = 0;
+    for (const auto &co : chunkOut) totalBlks += co.localBlocks.size();
+    std::vector<C2hSeqBlock> blocks;
+    blocks.reserve(totalBlks);
+
+    for (size_t c = 0; c < nChunks; ++c) {
+        auto &co = chunkOut[c];
+        if (!co.localBlocks.empty()) {
+            size_t extraBot = 0, extraTop = 0;
+            for (size_t nc = c + 1; nc < nChunks; ++nc) {
+                extraBot += chunkOut[nc].leadBot.size();
+                extraTop += chunkOut[nc].leadTop.size();
+                if (!chunkOut[nc].localBlocks.empty()) break;
+            }
+            if (extraBot > 0) co.localBlocks.back().botSegs.reserve(co.localBlocks.back().botSegs.size() + extraBot);
+            if (extraTop > 0) co.localBlocks.back().topSegs.reserve(co.localBlocks.back().topSegs.size() + extraTop);
+        }
+        if (!co.leadBot.empty() || !co.leadTop.empty()) {
             if (blocks.empty()) {
                 throw chal_exception("Invalid .c2h: 'a' record before any 's' record");
             }
-            C2hSeqBlock &blk = blocks.back();
-            if (curIsBottom) {
-                RawBotSeg bs;
-                bs.name = parseInt64Fast(p, end);
-                bs.start = parseInt64Fast(p, end);
-                bs.length = static_cast<hal_size_t>(parseInt64Fast(p, end));
-                blk.totalLength += bs.length;
-                blk.botSegs.push_back(bs);
-            } else {
-                RawTopSeg ts;
-                ts.start = parseInt64Fast(p, end);
-                ts.length = static_cast<hal_size_t>(parseInt64Fast(p, end));
-                blk.totalLength += ts.length;
-                skipWs(p, end);
-                if (p < end && (*p >= '0' && *p <= '9')) {
-                    ts.parentName = parseInt64Fast(p, end);
-                    int64_t orient = parseInt64Fast(p, end);
-                    ts.hasParent = 1;
-                    ts.reversed = (orient == 0) ? 1 : 0;
-                } else {
-                    // Exact match to cactusHalTopSegment.h lines 53-57:
-                    // insertion without parent sets _reversed = true!
-                    ts.parentName = -1;
-                    ts.hasParent = 0;
-                    ts.reversed = 1;
-                }
-                blk.topSegs.push_back(ts);
+            C2hSeqBlock &prev = blocks.back();
+            prev.totalLength += co.leadLen;
+            if (!co.leadBot.empty()) {
+                prev.botSegs.insert(prev.botSegs.end(), co.leadBot.begin(), co.leadBot.end());
+                std::vector<RawBotSeg>().swap(co.leadBot);
             }
-        } else {
-            throw chal_exception(std::string("Expected 's' or 'a' token in .c2h, got '") + rec + "'");
+            if (!co.leadTop.empty()) {
+                prev.topSegs.insert(prev.topSegs.end(), co.leadTop.begin(), co.leadTop.end());
+                std::vector<RawTopSeg>().swap(co.leadTop);
+            }
         }
+        for (auto &blk : co.localBlocks) {
+            blocks.push_back(std::move(blk));
+        }
+        co.localBlocks.clear();
     }
     return blocks;
 }
@@ -330,7 +522,7 @@ void appendCactusSubtree(ChalAlignment &aln,
     double tPh0 = chalNow();
     MmapFile c2hMap(c2hPath);
     MmapFile faMap(faPath);
-    std::vector<C2hSeqBlock> blocks = parseC2hFast(c2hMap.data, c2hMap.size);
+    std::vector<C2hSeqBlock> blocks = parseC2hFast(c2hMap.data, c2hMap.size, std::max(1, numThreads));
     double tPh1 = chalNow();
     bookmarkFastaBlocks(faMap.data, faMap.size, blocks);
     double tPh2 = chalNow();
@@ -457,16 +649,30 @@ void appendCactusSubtree(ChalAlignment &aln,
                     const char *fp = blk.faBodyStart;
                     const char *fend = blk.faBodyEnd;
                     while (fp < fend) {
-                        if (static_cast<unsigned char>(*fp) > ' ') {
-                            if (*fp == ';') {
-                                while (fp < fend && *fp != '\n') {
-                                    ++fp;
-                                }
-                                continue;
+                        const void *nl = std::memchr(fp, '\n', static_cast<size_t>(fend - fp));
+                        const char *le = nl ? static_cast<const char *>(nl) : fend;
+                        const char *ls = fp;
+                        const char *tr = le;
+                        while (tr > ls && static_cast<unsigned char>(*(tr - 1)) <= ' ') --tr;
+                        bool simpleLine = (ls < tr && *ls != ';');
+                        if (simpleLine) {
+                            for (const char *q = ls; q < tr; ++q) {
+                                unsigned char uc = static_cast<unsigned char>(*q);
+                                if (uc <= ' ' || uc == ';') { simpleLine = false; break; }
                             }
-                            cleanBuf.push_back(*fp);
                         }
-                        ++fp;
+                        if (simpleLine) {
+                            cleanBuf.append(ls, static_cast<size_t>(tr - ls));
+                        } else {
+                            while (ls < le) {
+                                if (static_cast<unsigned char>(*ls) > ' ') {
+                                    if (*ls == ';') break;
+                                    cleanBuf.push_back(*ls);
+                                }
+                                ++ls;
+                            }
+                        }
+                        fp = nl ? (le + 1) : fend;
                     }
                     if (cleanBuf.size() != seq.length) {
                         errMsgs[sIdx] = "setString: input FASTA string of length " + std::to_string(cleanBuf.size()) +
@@ -567,29 +773,60 @@ void appendCactusSubtree(ChalAlignment &aln,
         }
     }
 
-    // 5. Populate BottomSegments of subtree root & build fast Name -> bottomArrayIdx lookup
+    // 5. Populate BottomSegments of subtree root & build fast Name -> bottomArrayIdx lookup (parallel across all cores)
     double tPh3 = chalNow();
     ChalGenome &rootGenome = aln.genomes[static_cast<size_t>(rootGIdx)];
     const uint32_t numRootChildren = rootGenome.botNumChildren;
 
-    int64_t minBotName = std::numeric_limits<int64_t>::max();
-    int64_t maxBotName = std::numeric_limits<int64_t>::min();
+    struct BotBlkSlice {
+        const C2hSeqBlock *blk;
+        const ChalSequence *seq;
+        size_t flatStart;
+        size_t flatEnd;
+    };
+    std::vector<BotBlkSlice> rootBotSlices;
     size_t totalScannedBot = 0;
 
     if (auto it = eventBlockIdxs.find(rootName); it != eventBlockIdxs.end()) {
+        rootBotSlices.reserve(it->second.size());
         for (size_t bIdx : it->second) {
             const C2hSeqBlock &blk = blocks[bIdx];
-            if (!blk.isBottom) {
-                continue;
-            }
+            if (!blk.isBottom || blk.botSegs.empty()) continue;
             const ChalSequence *seq = rootGenome.getSequence(blk.seqName);
-            if (seq == nullptr) {
-                continue;
-            }
-            for (const RawBotSeg &bs : blk.botSegs) {
-                minBotName = std::min(minBotName, bs.name);
-                maxBotName = std::max(maxBotName, bs.name);
-                ++totalScannedBot;
+            if (seq == nullptr) continue;
+            size_t cnt = blk.botSegs.size();
+            rootBotSlices.push_back({&blk, seq, totalScannedBot, totalScannedBot + cnt});
+            totalScannedBot += cnt;
+        }
+    }
+
+    int64_t minBotName = std::numeric_limits<int64_t>::max();
+    int64_t maxBotName = std::numeric_limits<int64_t>::min();
+    const int effThreads = std::max(1, numThreads);
+    if (totalScannedBot > 0) {
+        const size_t nBotParts = (effThreads > 1 && totalScannedBot >= 65536u)
+                                     ? static_cast<size_t>(effThreads)
+                                     : 1u;
+#pragma omp parallel for num_threads(static_cast<int>(nBotParts)) schedule(static, 1) \
+    reduction(min : minBotName) reduction(max : maxBotName) if (nBotParts > 1)
+        for (size_t p = 0; p < nBotParts; ++p) {
+            const size_t lo = (totalScannedBot * p) / nBotParts;
+            const size_t hi = (totalScannedBot * (p + 1)) / nBotParts;
+            if (lo >= hi) continue;
+            auto sit = std::upper_bound(rootBotSlices.begin(), rootBotSlices.end(), lo,
+                                        [](size_t v, const BotBlkSlice &s) { return v < s.flatEnd; });
+            size_t cur = lo;
+            while (cur < hi && sit != rootBotSlices.end()) {
+                const size_t sLo = cur - sit->flatStart;
+                const size_t sHi = std::min(hi, sit->flatEnd) - sit->flatStart;
+                const auto &segs = sit->blk->botSegs;
+                for (size_t k = sLo; k < sHi; ++k) {
+                    int64_t nm = segs[k].name;
+                    if (nm < minBotName) minBotName = nm;
+                    if (nm > maxBotName) maxBotName = nm;
+                }
+                cur = sit->flatStart + sHi;
+                ++sit;
             }
         }
     }
@@ -609,31 +846,66 @@ void appendCactusSubtree(ChalAlignment &aln,
         sparseNameMap.init(totalScannedBot);
     }
 
-    if (auto it = eventBlockIdxs.find(rootName); it != eventBlockIdxs.end()) {
-        for (size_t bIdx : it->second) {
-            const C2hSeqBlock &blk = blocks[bIdx];
-            if (!blk.isBottom) {
-                continue;
-            }
-            const ChalSequence *seq = rootGenome.getSequence(blk.seqName);
-            if (seq == nullptr) {
-                continue;
-            }
-            hal_index_t arrIdx = seq->botSegStart;
-            for (const RawBotSeg &bs : blk.botSegs) {
-                hal_index_t gStart = seq->startPos + bs.start;
-                rootGenome.botStart[static_cast<size_t>(arrIdx)] = gStart;
-                rootGenome.botStart[static_cast<size_t>(arrIdx) + 1] = gStart + static_cast<hal_index_t>(bs.length);
-                rootGenome.botTopParse[static_cast<size_t>(arrIdx)] = NULL_INDEX;
-                if (useDenseNameMap) {
-                    size_t off = static_cast<size_t>(static_cast<uint64_t>(bs.name) - static_cast<uint64_t>(minBotName));
-                    if (denseNameMap[off] == NULL_INDEX) {
-                        denseNameMap[off] = arrIdx;
+    if (totalScannedBot > 0) {
+        const size_t nBotParts = (useDenseNameMap && effThreads > 1 && totalScannedBot >= 65536u)
+                                     ? static_cast<size_t>(effThreads)
+                                     : 1u;
+        if (nBotParts > 1) {
+#pragma omp parallel for num_threads(static_cast<int>(nBotParts)) schedule(static, 1)
+            for (size_t p = 0; p < nBotParts; ++p) {
+                const size_t lo = (totalScannedBot * p) / nBotParts;
+                const size_t hi = (totalScannedBot * (p + 1)) / nBotParts;
+                if (lo >= hi) continue;
+                auto sit = std::upper_bound(rootBotSlices.begin(), rootBotSlices.end(), lo,
+                                            [](size_t v, const BotBlkSlice &s) { return v < s.flatEnd; });
+                size_t cur = lo;
+                while (cur < hi && sit != rootBotSlices.end()) {
+                    const size_t sLo = cur - sit->flatStart;
+                    const size_t sHi = std::min(hi, sit->flatEnd) - sit->flatStart;
+                    const auto &segs = sit->blk->botSegs;
+                    const hal_index_t seqStart = sit->seq->startPos;
+                    hal_index_t arrIdx = sit->seq->botSegStart + static_cast<hal_index_t>(sLo);
+                    for (size_t k = sLo; k < sHi; ++k, ++arrIdx) {
+                        const RawBotSeg &bs = segs[k];
+                        rootGenome.botStart[static_cast<size_t>(arrIdx)] = seqStart + bs.start;
+                        rootGenome.botTopParse[static_cast<size_t>(arrIdx)] = NULL_INDEX;
+                        size_t off = static_cast<size_t>(static_cast<uint64_t>(bs.name) - static_cast<uint64_t>(minBotName));
+                        hal_index_t prev = __atomic_load_n(&denseNameMap[off], __ATOMIC_RELAXED);
+                        while (prev == NULL_INDEX || arrIdx < prev) {
+                            if (__atomic_compare_exchange_n(&denseNameMap[off], &prev, arrIdx, true,
+                                                            __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                                break;
+                            }
+                        }
                     }
-                } else {
-                    sparseNameMap.insert(bs.name, arrIdx);
+                    cur = sit->flatStart + sHi;
+                    ++sit;
                 }
-                ++arrIdx;
+            }
+            for (const BotBlkSlice &sl : rootBotSlices) {
+                const RawBotSeg &last = sl.blk->botSegs.back();
+                const hal_index_t endIdx = sl.seq->botSegStart + static_cast<hal_index_t>(sl.blk->botSegs.size());
+                rootGenome.botStart[static_cast<size_t>(endIdx)] =
+                    sl.seq->startPos + last.start + static_cast<hal_index_t>(last.length);
+            }
+        } else {
+            for (const BotBlkSlice &sl : rootBotSlices) {
+                hal_index_t arrIdx = sl.seq->botSegStart;
+                for (const RawBotSeg &bs : sl.blk->botSegs) {
+                    hal_index_t gStart = sl.seq->startPos + bs.start;
+                    rootGenome.botStart[static_cast<size_t>(arrIdx)] = gStart;
+                    rootGenome.botStart[static_cast<size_t>(arrIdx) + 1] = gStart + static_cast<hal_index_t>(bs.length);
+                    rootGenome.botTopParse[static_cast<size_t>(arrIdx)] = NULL_INDEX;
+                    if (useDenseNameMap) {
+                        size_t off = static_cast<size_t>(static_cast<uint64_t>(bs.name) - static_cast<uint64_t>(minBotName));
+                        if (denseNameMap[off] == NULL_INDEX) {
+                            denseNameMap[off] = arrIdx;
+                        }
+                    } else {
+                        sparseNameMap.insert(bs.name, arrIdx);
+                    }
+                    ++arrIdx;
+                }
             }
         }
     }
@@ -648,14 +920,12 @@ void appendCactusSubtree(ChalAlignment &aln,
         return (totalScannedBot > 0) ? sparseNameMap.find(name) : NULL_INDEX;
     };
 
-    // 6. Populate TopSegments of each active child genome in parallel across children!
+    // 6. Populate TopSegments of each active child genome in parallel across ALL numThreads cores!
     double tPh4 = chalNow();
     const size_t nChildren = rootGenome.childGenomeIdxs.size();
-    int childThreads = std::max(1, std::min(numThreads, static_cast<int>(nChildren)));
     bool childFailed = false;
     std::string childErrMsg;
 
-#pragma omp parallel for num_threads(childThreads) schedule(dynamic, 1) if (childThreads > 1)
     for (size_t cSlot = 0; cSlot < nChildren; ++cSlot) {
         int32_t cGIdx = rootGenome.childGenomeIdxs[cSlot];
         ChalGenome &childG = aln.genomes[static_cast<size_t>(cGIdx)];
@@ -667,65 +937,135 @@ void appendCactusSubtree(ChalAlignment &aln,
             continue;
         }
 
-        // Flat array tracking last paralog TopSegment index per parent BottomSegment (replaces std::map _dupCache)
-        std::vector<hal_index_t> lastDupForParent(rootGenome.numBotSegs, NULL_INDEX);
-
+        struct TopBlkSlice {
+            const C2hSeqBlock *blk;
+            const ChalSequence *seq;
+            size_t flatStart;
+            size_t flatEnd;
+        };
+        std::vector<TopBlkSlice> topSlices;
+        topSlices.reserve(bit->second.size());
+        size_t totalChildTop = 0;
         for (size_t bIdx : bit->second) {
             const C2hSeqBlock &blk = blocks[bIdx];
-            if (blk.isBottom) {
-                continue;
-            }
+            if (blk.isBottom || blk.topSegs.empty()) continue;
             const ChalSequence *seq = childG.getSequence(blk.seqName);
-            if (seq == nullptr) {
-                continue;
-            }
-            hal_index_t tArr = seq->topSegStart;
-            for (const RawTopSeg &ts : blk.topSegs) {
-                hal_index_t gStart = seq->startPos + ts.start;
-                childG.topStart[static_cast<size_t>(tArr)] = gStart;
-                childG.topStart[static_cast<size_t>(tArr) + 1] = gStart + static_cast<hal_index_t>(ts.length);
-                childG.topParentRev[static_cast<size_t>(tArr)] = ts.reversed;
-                childG.topParent[static_cast<size_t>(tArr)] = NULL_INDEX;
-                childG.topBottomParse[static_cast<size_t>(tArr)] = NULL_INDEX;
-                childG.topNextParalogy[static_cast<size_t>(tArr)] = NULL_INDEX;
+            if (seq == nullptr) continue;
+            size_t cnt = blk.topSegs.size();
+            topSlices.push_back({&blk, seq, totalChildTop, totalChildTop + cnt});
+            totalChildTop += cnt;
+        }
 
-                if (ts.hasParent) {
-                    hal_index_t pBotIdx = lookupParentBotIdx(ts.parentName);
-                    if (pBotIdx == NULL_INDEX) {
+        if (totalChildTop > 0) {
+            const size_t nTopParts = (effThreads > 1 && totalChildTop >= 32768u)
+                                         ? static_cast<size_t>(effThreads)
+                                         : 1u;
+            std::vector<std::vector<hal_index_t>> perPartDupLosers(nTopParts);
+
+#pragma omp parallel for num_threads(static_cast<int>(nTopParts)) schedule(static, 1) if (nTopParts > 1)
+            for (size_t p = 0; p < nTopParts; ++p) {
+                const size_t lo = (totalChildTop * p) / nTopParts;
+                const size_t hi = (totalChildTop * (p + 1)) / nTopParts;
+                if (lo >= hi) continue;
+                auto &losers = perPartDupLosers[p];
+                auto sit = std::upper_bound(topSlices.begin(), topSlices.end(), lo,
+                                            [](size_t v, const TopBlkSlice &s) { return v < s.flatEnd; });
+                size_t cur = lo;
+                while (cur < hi && sit != topSlices.end()) {
+                    if (__atomic_load_n(&childFailed, __ATOMIC_RELAXED)) break;
+                    const size_t sLo = cur - sit->flatStart;
+                    const size_t sHi = std::min(hi, sit->flatEnd) - sit->flatStart;
+                    const auto &segs = sit->blk->topSegs;
+                    const hal_index_t seqStart = sit->seq->startPos;
+                    hal_index_t tArr = sit->seq->topSegStart + static_cast<hal_index_t>(sLo);
+                    for (size_t k = sLo; k < sHi; ++k, ++tArr) {
+                        const RawTopSeg &ts = segs[k];
+                        childG.topStart[static_cast<size_t>(tArr)] = seqStart + ts.start;
+                        childG.topParentRev[static_cast<size_t>(tArr)] = ts.reversed;
+                        childG.topParent[static_cast<size_t>(tArr)] = NULL_INDEX;
+                        childG.topBottomParse[static_cast<size_t>(tArr)] = NULL_INDEX;
+                        childG.topNextParalogy[static_cast<size_t>(tArr)] = NULL_INDEX;
+
+                        if (ts.hasParent) {
+                            hal_index_t pBotIdx = lookupParentBotIdx(ts.parentName);
+                            if (pBotIdx == NULL_INDEX) {
 #pragma omp critical
-                        {
-                            childFailed = true;
-                            childErrMsg = "Fatal error adding a top segment with parent " +
-                                          std::to_string(ts.parentName) + ": no bottom segment scanned.";
-                        }
-                        break;
-                    }
-                    childG.topParent[static_cast<size_t>(tArr)] = pBotIdx;
+                                {
+                                    if (!childFailed) {
+                                        childFailed = true;
+                                        childErrMsg = "Fatal error adding a top segment with parent " +
+                                                      std::to_string(ts.parentName) + ": no bottom segment scanned.";
+                                    }
+                                }
+                                break;
+                            }
+                            childG.topParent[static_cast<size_t>(tArr)] = pBotIdx;
 
-                    size_t botChildOff = static_cast<size_t>(pBotIdx) * numRootChildren + cSlot;
-                    hal_index_t curChildIdx = rootGenome.botChildIdx[botChildOff];
-                    if (curChildIdx == NULL_INDEX) {
-                        rootGenome.botChildIdx[botChildOff] = tArr;
-                        rootGenome.botChildRev[botChildOff] = ts.reversed;
-                        lastDupForParent[static_cast<size_t>(pBotIdx)] = tArr;
-                    } else {
-                        // Circular paralogy list in exact increasing arrayIndex order
-                        hal_index_t prevIdx = lastDupForParent[static_cast<size_t>(pBotIdx)];
-                        childG.topNextParalogy[static_cast<size_t>(prevIdx)] = tArr;
-                        childG.topNextParalogy[static_cast<size_t>(tArr)] = curChildIdx;
-                        lastDupForParent[static_cast<size_t>(pBotIdx)] = tArr;
+                            size_t botChildOff = static_cast<size_t>(pBotIdx) * numRootChildren + cSlot;
+                            hal_index_t expected = NULL_INDEX;
+                            if (__atomic_compare_exchange_n(&rootGenome.botChildIdx[botChildOff], &expected, tArr,
+                                                            false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                                rootGenome.botChildRev[botChildOff] = ts.reversed;
+                            } else {
+                                losers.push_back(tArr);
+                            }
+                        }
+                    }
+                    cur = sit->flatStart + sHi;
+                    ++sit;
+                }
+            }
+
+            if (childFailed) break;
+
+            for (const TopBlkSlice &sl : topSlices) {
+                const RawTopSeg &last = sl.blk->topSegs.back();
+                const hal_index_t endIdx = sl.seq->topSegStart + static_cast<hal_index_t>(sl.blk->topSegs.size());
+                childG.topStart[static_cast<size_t>(endIdx)] =
+                    sl.seq->startPos + last.start + static_cast<hal_index_t>(last.length);
+            }
+
+            // Reconstruct exact deterministic circular paralogy lists in strictly ascending tArr order
+            // for every parent bottom segment that had >= 2 paralogous top segments.
+            size_t totalLosers = 0;
+            for (const auto &v : perPartDupLosers) totalLosers += v.size();
+            if (totalLosers > 0) {
+                std::vector<std::pair<hal_index_t, hal_index_t>> dupPairs;
+                dupPairs.reserve(totalLosers * 2u);
+                for (const auto &v : perPartDupLosers) {
+                    for (hal_index_t tArr : v) {
+                        hal_index_t pBotIdx = childG.topParent[static_cast<size_t>(tArr)];
+                        size_t botChildOff = static_cast<size_t>(pBotIdx) * numRootChildren + cSlot;
+                        hal_index_t winner = rootGenome.botChildIdx[botChildOff];
+                        if (winner != NULL_INDEX) {
+                            dupPairs.emplace_back(pBotIdx, winner);
+                            rootGenome.botChildIdx[botChildOff] = NULL_INDEX;
+                        }
+                        dupPairs.emplace_back(pBotIdx, tArr);
                     }
                 }
-                ++tArr;
-            }
-            if (childFailed) {
-                break;
+                std::sort(dupPairs.begin(), dupPairs.end());
+                size_t di = 0;
+                while (di < dupPairs.size()) {
+                    const hal_index_t pBotIdx = dupPairs[di].first;
+                    size_t dj = di + 1;
+                    while (dj < dupPairs.size() && dupPairs[dj].first == pBotIdx) ++dj;
+                    const hal_index_t firstT = dupPairs[di].second;
+                    const size_t botChildOff = static_cast<size_t>(pBotIdx) * numRootChildren + cSlot;
+                    rootGenome.botChildIdx[botChildOff] = firstT;
+                    rootGenome.botChildRev[botChildOff] = childG.topParentRev[static_cast<size_t>(firstT)];
+                    for (size_t dk = di; dk + 1 < dj; ++dk) {
+                        childG.topNextParalogy[static_cast<size_t>(dupPairs[dk].second)] = dupPairs[dk + 1].second;
+                    }
+                    childG.topNextParalogy[static_cast<size_t>(dupPairs[dj - 1].second)] = firstT;
+                    di = dj;
+                }
             }
         }
 
         if (!childFailed && childG.numBotSegs > 0) {
-            aln.loadGenomeBot(cGIdx, 1);
-            updateGenomeParseInfo(childG, 1);
+            aln.loadGenomeBot(cGIdx, effThreads);
+            updateGenomeParseInfo(childG, effThreads);
         }
     }
 

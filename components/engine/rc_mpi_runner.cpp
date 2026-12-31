@@ -248,16 +248,57 @@ static uint64_t queryMemTotalGiB() {
         long long v = std::atoll(ov);
         if (v > 0) return static_cast<uint64_t>(v);
     }
-    std::ifstream ifs("/proc/meminfo");
-    std::string key, unit;
-    uint64_t valKb = 0;
-    while (ifs >> key >> valKb) {
-        std::getline(ifs, unit);
-        if (key == "MemTotal:") {
-            return std::max<uint64_t>(1ULL, (valKb + (1ULL << 19)) >> 20);
+    uint64_t memTotalKb = 0, hugePagesTotal = 0, hugePageSizeKb = 2048ULL;
+    {
+        std::ifstream ifs("/proc/meminfo");
+        std::string key, unit;
+        uint64_t val = 0;
+        while (ifs >> key >> val) {
+            std::getline(ifs, unit);
+            if (key == "MemTotal:") memTotalKb = val;
+            else if (key == "HugePages_Total:") hugePagesTotal = val;
+            else if (key == "Hugepagesize:") hugePageSizeKb = val;
         }
     }
-    return 64ULL;
+    uint64_t usableBytes = 64ULL << 30;
+    if (memTotalKb > 0) {
+        /* Exclude reserved HugeTLB pages (e.g. 64 GiB Flat-Mode HBM) unavailable to regular DDR allocations */
+        uint64_t hugeKb = hugePagesTotal * hugePageSizeKb;
+        uint64_t ddrKb = (memTotalKb > hugeKb) ? (memTotalKb - hugeKb) : memTotalKb;
+        usableBytes = ddrKb * 1024ULL;
+    }
+    /* Clamp to Linux cgroup v1 (hierarchical_memory_limit / memory.limit_in_bytes) or v2 (memory.max) */
+    {
+        std::ifstream cg("/proc/self/cgroup");
+        std::string line;
+        while (std::getline(cg, line)) {
+            auto p1 = line.find(':');
+            if (p1 == std::string::npos) continue;
+            auto p2 = line.find(':', p1 + 1);
+            if (p2 == std::string::npos) continue;
+            std::string subsys = line.substr(p1 + 1, p2 - p1 - 1);
+            std::string rel    = line.substr(p2 + 1);
+            if (subsys == "memory") {
+                std::string statPath = "/sys/fs/cgroup/memory" + rel + "/memory.stat";
+                std::ifstream st(statPath);
+                std::string sk;
+                uint64_t sv = 0;
+                while (st >> sk >> sv) {
+                    if (sk == "hierarchical_memory_limit" && sv > (1ULL << 30) && sv < (1ULL << 58)) {
+                        usableBytes = std::min(usableBytes, sv);
+                    }
+                }
+            } else if (subsys.empty()) {
+                std::ifstream mm("/sys/fs/cgroup" + rel + "/memory.max");
+                std::string sv;
+                if (mm >> sv && sv != "max") {
+                    uint64_t v = std::strtoull(sv.c_str(), nullptr, 10);
+                    if (v > (1ULL << 30) && v < (1ULL << 58)) usableBytes = std::min(usableBytes, v);
+                }
+            }
+        }
+    }
+    return std::max<uint64_t>(1ULL, (usableBytes + (1ULL << 29)) >> 30);
 }
 
 struct BarZstdWireHdr {
@@ -266,12 +307,12 @@ struct BarZstdWireHdr {
     uint64_t rawBytes = 0ULL;
 };
 
-static std::vector<uint8_t> compressBarBlobZstd(const uint8_t *raw, size_t rawLen) {
+static std::vector<uint8_t> compressBarBlobZstd(const uint8_t *raw, size_t rawLen, bool allowZstd = true) {
     BarZstdWireHdr hdr{};
     hdr.magic    = 0x5243425Au;
     hdr.flags    = 0u;
     hdr.rawBytes = static_cast<uint64_t>(rawLen);
-    if (rawLen >= 1024u) {
+    if (allowZstd && rawLen >= 1024u) {
         const size_t bound = ZSTD_compressBound(rawLen);
         std::vector<uint8_t> out(sizeof(hdr) + bound);
         const size_t csz = ZSTD_compress(out.data() + sizeof(hdr), bound, raw, rawLen, 1);
@@ -520,7 +561,8 @@ static std::vector<int> parseCpuListString(const std::string &s) {
 }
 
 static MpiRankCpuTopology discoverRankTopology(int nodeLocalRank, int nodeLocalSize, int nodeCoresArg,
-                                               bool reserveBrokerCore = false) {
+                                               bool reserveBrokerCore = false,
+                                               MPI_Comm nodeComm = MPI_COMM_NULL) {
     MpiRankCpuTopology topo;
     cpu_set_t mask;
     CPU_ZERO(&mask);
@@ -585,9 +627,50 @@ static MpiRankCpuTopology discoverRankTopology(int nodeLocalRank, int nodeLocalS
         numaGroups.push_back(std::move(ng));
     }
 
+    /*
+     * Detect whether an external launcher (e.g., numactl --cpunodebind=$i or mpirun --bind-to numa)
+     * already partitioned local ranks onto disjoint CPU affinity masks so we don't slice them twice.
+     */
+    int effLocalRank = nodeLocalRank;
+    int effLocalSize = nodeLocalSize;
+    int totalAllNodePhys = static_cast<int>(totalNodePhys);
+    if (nodeLocalSize > 1 && nodeComm != MPI_COMM_NULL) {
+        int myFirstCpu = allowed.empty() ? -1 : allowed.front();
+        int myPhys     = static_cast<int>(totalNodePhys);
+        std::vector<int> firstCpus(static_cast<size_t>(nodeLocalSize), -1);
+        std::vector<int> rankPhys(static_cast<size_t>(nodeLocalSize), 0);
+        MPI_Allgather(&myFirstCpu, 1, MPI_INT, firstCpus.data(), 1, MPI_INT, nodeComm);
+        MPI_Allgather(&myPhys, 1, MPI_INT, rankPhys.data(), 1, MPI_INT, nodeComm);
+
+        int sameBefore = 0;
+        int sameTotal  = 0;
+        std::map<int, int> groupPhys;
+        for (int r = 0; r < nodeLocalSize; ++r) {
+            if (firstCpus[static_cast<size_t>(r)] == myFirstCpu) {
+                if (r < nodeLocalRank) ++sameBefore;
+                ++sameTotal;
+            }
+            if (firstCpus[static_cast<size_t>(r)] >= 0) {
+                groupPhys[firstCpus[static_cast<size_t>(r)]] =
+                    std::max(groupPhys[firstCpus[static_cast<size_t>(r)]], rankPhys[static_cast<size_t>(r)]);
+            }
+        }
+        if (sameTotal >= 1 && sameTotal < nodeLocalSize) {
+            effLocalRank = sameBefore;
+            effLocalSize = sameTotal;
+            int sumPhys = 0;
+            for (const auto &kv : groupPhys) sumPhys += kv.second;
+            if (sumPhys > 0) totalAllNodePhys = sumPhys;
+        }
+    }
+
     const int effNodePhysCap = (nodeCoresArg > 0)
-                                   ? std::min<int>(nodeCoresArg, static_cast<int>(totalNodePhys))
-                                   : static_cast<int>(totalNodePhys);
+                                   ? std::min<int>(nodeCoresArg, totalAllNodePhys)
+                                   : totalAllNodePhys;
+    const int effMaskPhysCap = (effLocalSize == nodeLocalSize)
+                                   ? effNodePhysCap
+                                   : std::min<int>(static_cast<int>(totalNodePhys),
+                                                   std::max(1, (effNodePhysCap * effLocalSize + nodeLocalSize - 1) / nodeLocalSize));
 
     /* Assign physical cores to this rank cleanly along NUMA boundaries, preserving each core's NUMA node! */
     struct AssignedCore {
@@ -595,9 +678,9 @@ static MpiRankCpuTopology discoverRankTopology(int nodeLocalRank, int nodeLocalS
         std::vector<int> siblings;
     };
     std::vector<AssignedCore> myCores;
-    if (nodeLocalSize <= 1) {
-        /* Single rank owns the whole node (e.g. nc-e 2x24C, p3 2x36C, or 192C/256C Zen 4/5) */
-        int rem = effNodePhysCap;
+    if (effLocalSize <= 1) {
+        /* Single rank owns its entire affinity mask (whole node, or pre-bound dedicated NUMA die!) */
+        int rem = effMaskPhysCap;
         for (const auto &ng : numaGroups) {
             for (const auto &pr : ng.cores) {
                 if (rem-- <= 0) break;
@@ -605,13 +688,13 @@ static MpiRankCpuTopology discoverRankTopology(int nodeLocalRank, int nodeLocalS
             }
             if (rem <= 0) break;
         }
-    } else if (numaGroups.size() >= static_cast<size_t>(nodeLocalSize)) {
+    } else if (numaGroups.size() >= static_cast<size_t>(effLocalSize)) {
         /* 1+ dedicated NUMA sockets per rank (e.g., p3 np=2 -> Rank 0 = NUMA 0 [36C], Rank 1 = NUMA 1 [36C]) */
         const size_t nNuma = numaGroups.size();
-        const size_t b = (nNuma * static_cast<size_t>(nodeLocalRank)) / static_cast<size_t>(nodeLocalSize);
-        const size_t e = (nNuma * static_cast<size_t>(nodeLocalRank + 1)) / static_cast<size_t>(nodeLocalSize);
-        const int perRankCap = std::max(1, (effNodePhysCap / nodeLocalSize) +
-                                               (nodeLocalRank < (effNodePhysCap % nodeLocalSize) ? 1 : 0));
+        const size_t b = (nNuma * static_cast<size_t>(effLocalRank)) / static_cast<size_t>(effLocalSize);
+        const size_t e = (nNuma * static_cast<size_t>(effLocalRank + 1)) / static_cast<size_t>(effLocalSize);
+        const int perRankCap = std::max(1, (effMaskPhysCap / effLocalSize) +
+                                               (effLocalRank < (effMaskPhysCap % effLocalSize) ? 1 : 0));
         int rem = perRankCap;
         for (size_t ni = b; ni < e && rem > 0; ++ni) {
             for (const auto &pr : numaGroups[ni].cores) {
@@ -620,19 +703,19 @@ static MpiRankCpuTopology discoverRankTopology(int nodeLocalRank, int nodeLocalS
             }
         }
     } else {
-        /* More ranks than NUMA nodes on this machine (e.g., np=4 on 1-2 socket box): slice physical cores evenly */
+        /* More ranks than NUMA nodes in this affinity mask: slice physical cores evenly */
         std::vector<AssignedCore> flat;
-        flat.reserve(static_cast<size_t>(effNodePhysCap));
+        flat.reserve(static_cast<size_t>(effMaskPhysCap));
         for (const auto &ng : numaGroups) {
             for (const auto &pr : ng.cores) {
-                if (static_cast<int>(flat.size()) >= effNodePhysCap) break;
+                if (static_cast<int>(flat.size()) >= effMaskPhysCap) break;
                 flat.push_back(AssignedCore{ng.nodeId, pr.second});
             }
         }
-        const size_t b = (flat.size() * static_cast<size_t>(nodeLocalRank)) / static_cast<size_t>(nodeLocalSize);
-        const size_t e = (flat.size() * static_cast<size_t>(nodeLocalRank + 1)) / static_cast<size_t>(nodeLocalSize);
+        const size_t b = (flat.size() * static_cast<size_t>(effLocalRank)) / static_cast<size_t>(effLocalSize);
+        const size_t e = (flat.size() * static_cast<size_t>(effLocalRank + 1)) / static_cast<size_t>(effLocalSize);
         for (size_t i = b; i < e; ++i) myCores.push_back(flat[i]);
-        if (myCores.empty() && !flat.empty()) myCores.push_back(flat[static_cast<size_t>(nodeLocalRank) % flat.size()]);
+        if (myCores.empty() && !flat.empty()) myCores.push_back(flat[static_cast<size_t>(effLocalRank) % flat.size()]);
     }
 
     if (reserveBrokerCore && myCores.size() >= 2u) {
@@ -1763,6 +1846,18 @@ public:
         item->cv.wait(lk, [&]() { return item->done || aborted_.load(std::memory_order_acquire); });
     }
 
+    /* Non-blocking zero-copy move variant so distBridgeThread blasts all helpers in parallel
+     * without stalling on HMPI rendezvous completion of helper #1 before feeding helpers #2..#15! */
+    void sendBarBlobMoveAsync(int dstRank, uint64_t chanKey, std::vector<uint8_t> &&payload) {
+        auto item = std::make_shared<OutBlobItem>();
+        item->dstRank     = dstRank;
+        item->hdr.chanKey = chanKey;
+        item->hdr.byteLen = payload.size();
+        item->data        = std::move(payload);
+        std::lock_guard<std::mutex> lk(outMtx_);
+        outBlobQ_.push_back(std::move(item));
+    }
+
     std::vector<uint8_t> recvBarBlob(int srcRank, uint64_t chanKey) {
         std::unique_lock<std::mutex> lk(barInMtx_);
         barInCv_.wait(lk, [&]() {
@@ -1877,12 +1972,7 @@ public:
             }
         };
 
-        auto dispatchCoordMsg = [&](int src, const RcCtrlMsg &m) {
-            gcEvents.clear();
-            auto replies = coord_->handleMessage(src, m, gcEvents);
-            for (uint32_t evId : gcEvents) {
-                if (onGcEvent_) onGcEvent_(evId);
-            }
+        auto sendReplies = [&](const std::vector<std::pair<int, RcCtrlMsg>> &replies) {
             for (const auto &rp : replies) {
                 if (rp.first == 0) {
                     routeLocalReply(rp.second);
@@ -1896,9 +1986,31 @@ public:
             }
         };
 
+        auto dispatchCoordMsg = [&](int src, const RcCtrlMsg &m) {
+            gcEvents.clear();
+            auto replies = coord_->handleMessage(src, m, gcEvents);
+            for (uint32_t evId : gcEvents) {
+                if (onGcEvent_) onGcEvent_(evId);
+            }
+            sendReplies(replies);
+        };
+
         int backoffUs = 0;
+        double lastBarTimeoutPoll = 0.0;
         for (;;) {
             bool busy = false;
+
+            if (rank_ == 0 && coord_ && coord_->hasPendingBarReqs()) {
+                double tNow = nowSec();
+                if (tNow - lastBarTimeoutPoll >= 0.05) {
+                    lastBarTimeoutPoll = tNow;
+                    auto treplies = coord_->pollBarTimeouts(tNow);
+                    if (!treplies.empty()) {
+                        busy = true;
+                        sendReplies(treplies);
+                    }
+                }
+            }
 
             /* 1. Drain local outbound control messages */
             std::deque<RcCtrlMsg> localOut;
@@ -2128,7 +2240,19 @@ private:
  * rank physical/SMT CPUs at the BAR handshake right before extendFlowers + Dist-BAR + Ref + c2h! */
 /* (Dist-BAR owner bridge is now unified inside Just-In-Time runUnifiedConsolidatedZygote below.) */
 
+static void tryEnlargePipeMpi(int fd) {
+#ifdef F_SETPIPE_SZ
+    if (fd < 0) return;
+    if (::fcntl(fd, F_SETPIPE_SZ, 1 << 20) < 0) {
+        (void)::fcntl(fd, F_SETPIPE_SZ, 256 << 10);
+    }
+#else
+    (void)fd;
+#endif
+}
+
 static void runHelperDistBarZygote(int ownerRank,
+                                   bool ownerSameNode,
                                    uint32_t ancIdx,
                                    const EngineBinPaths &bins,
                                    const fs::path &localTmpDir,
@@ -2150,11 +2274,15 @@ static void runHelperDistBarZygote(int ownerRank,
     if (::pipe2(inPipe, O_CLOEXEC) != 0 || ::pipe2(outPipe, O_CLOEXEC) != 0 || ::pipe2(errPipe, O_CLOEXEC) != 0) {
         throw std::runtime_error("pipe2 failed in runHelperDistBarZygote");
     }
+    tryEnlargePipeMpi(inPipe[1]);
+    tryEnlargePipeMpi(outPipe[1]);
 
+    /* Reserve 1 core on >=8-core dies so helper MpiCommBroker + pipe I/O never starve behind ACTIVE OpenMP spin-wait! */
+    const int effHelperT = (helperThreads >= 8) ? (helperThreads - 1) : std::max(1, helperThreads);
     std::vector<std::string> cmd = {
         bins.consolidatedBin,
         "--params", cfgPath.string(),
-        "--threads", std::to_string(std::max(1, helperThreads))
+        "--threads", std::to_string(effHelperT)
     };
     std::vector<std::pair<std::string, std::string>> env = {{"RC_BAR_WORKER_MODE", "1"}};
 
@@ -2200,8 +2328,8 @@ static void runHelperDistBarZygote(int ownerRank,
             !readPipeExactMpi(outPipe[0], resBuf.data() + sizeof(rhdr), static_cast<size_t>(rhdr.payloadBytes))) {
             throw std::runtime_error("Failed reading Dist-BAR result payload from helper worker");
         }
-        auto zResBlob = compressBarBlobZstd(resBuf.data(), resBuf.size());
-        broker.sendBarBlob(ownerRank, chRes, zResBlob.data(), zResBlob.size());
+        auto zResBlob = compressBarBlobZstd(resBuf.data(), resBuf.size(), /*allowZstd=*/!ownerSameNode);
+        broker.sendBarBlobMoveAsync(ownerRank, chRes, std::move(zResBlob));
     }
 
     ::close(inPipe[1]);
@@ -2226,6 +2354,8 @@ static std::string runUnifiedConsolidatedZygote(const std::vector<std::string> &
                                                 const std::string &cfgXml,
                                                 uint32_t ancIdx,
                                                 int selfRank,
+                                                int selfNodeId,
+                                                const std::vector<int> &rankNodeIds,
                                                 bool canDistBar,
                                                 uint32_t maxBarHelpers,
                                                 int availPeers,
@@ -2268,6 +2398,8 @@ static std::string runUnifiedConsolidatedZygote(const std::vector<std::string> &
             closeIfOpen(ackPipe[0]); closeIfOpen(ackPipe[1]);
             throw std::runtime_error("pipe2(distbar) failed");
         }
+        tryEnlargePipeMpi(coordToParent[1]);
+        tryEnlargePipeMpi(parentToCoord[1]);
     }
     bool useRefPipe = static_cast<bool>(onEarlyRef);
     if (useRefPipe && ::pipe2(refPipe, O_CLOEXEC) != 0) useRefPipe = false;
@@ -2363,7 +2495,8 @@ static std::string runUnifiedConsolidatedZygote(const std::vector<std::string> &
                     const uint64_t chRes  = (static_cast<uint64_t>(ancIdx) << 8) | 3ULL;
 
                     for (size_t sl = 1; sl < barTeam.size(); ++sl) {
-                        broker.sendBarBlob(barTeam[sl], chCfg, cfgXml.data(), cfgXml.size());
+                        std::vector<uint8_t> cfgCopy(cfgXml.begin(), cfgXml.end());
+                        broker.sendBarBlobMoveAsync(barTeam[sl], chCfg, std::move(cfgCopy));
                     }
 
                     const int c2pFd = coordToParent[0];
@@ -2371,9 +2504,13 @@ static std::string runUnifiedConsolidatedZygote(const std::vector<std::string> &
                     coordToParent[0] = -1;
                     parentToCoord[1] = -1;
 
-                    distBridgeThread = std::thread([teamRanks = barTeam, chTask, chRes, c2pFd, p2cFd,
+                    distBridgeThread = std::thread([teamRanks = barTeam, selfNodeId, &rankNodeIds, chTask, chRes, c2pFd, p2cFd,
                                                     &broker, &pipeErr, &bridgeErr]() {
                         const size_t nHelpers = teamRanks.size() - 1u;
+                        auto isPeerSameNode = [&](int peerRank) -> bool {
+                            return peerRank >= 0 && static_cast<size_t>(peerRank) < rankNodeIds.size() &&
+                                   rankNodeIds[static_cast<size_t>(peerRank)] == selfNodeId;
+                        };
                         std::unordered_map<int, size_t> rankToSlot;
                         rankToSlot.reserve(nHelpers * 2u + 1u);
                         std::deque<size_t> availSlotQ;
@@ -2474,8 +2611,9 @@ static std::string runUnifiedConsolidatedZygote(const std::vector<std::string> &
                                     bridgeCv.notify_all();
                                 }
 
-                                auto zblob = compressBarBlobZstd(buf.data(), buf.size());
-                                broker.sendBarBlob(teamRanks[chosenSlot], chTask, zblob.data(), zblob.size());
+                                const int dstRank = teamRanks[chosenSlot];
+                                auto zblob = compressBarBlobZstd(buf.data(), buf.size(), /*allowZstd=*/!isPeerSameNode(dstRank));
+                                broker.sendBarBlobMoveAsync(dstRank, chTask, std::move(zblob));
                             }
                         } catch (const std::exception &e) {
                             pipeErr = e.what();
@@ -2492,9 +2630,11 @@ static std::string runUnifiedConsolidatedZygote(const std::vector<std::string> &
                         if (mpiToPipe.joinable()) mpiToPipe.join();
 
                         RcBarWireFrameHdr eofHdr{0u, 0u, 0ULL};
-                        auto zEof = compressBarBlobZstd(reinterpret_cast<const uint8_t *>(&eofHdr), sizeof(eofHdr));
                         for (size_t sl = 1; sl < teamRanks.size(); ++sl) {
-                            broker.sendBarBlob(teamRanks[sl], chTask, zEof.data(), zEof.size());
+                            const int dstRank = teamRanks[sl];
+                            auto zEof = compressBarBlobZstd(reinterpret_cast<const uint8_t *>(&eofHdr), sizeof(eofHdr),
+                                                            /*allowZstd=*/!isPeerSameNode(dstRank));
+                            broker.sendBarBlobMoveAsync(dstRank, chTask, std::move(zEof));
                         }
                         ::close(c2pFd);
                         ::close(p2cFd);
@@ -2510,7 +2650,11 @@ static std::string runUnifiedConsolidatedZygote(const std::vector<std::string> &
                                          (topo.hwSmtCpus.size() <= 256u);
 
                 RcConsBarGrantWire grant{};
-                const int barGrant = useSmtBar ? std::min<int>(256, static_cast<int>(topo.hwSmtCpus.size())) : physGrant;
+                int barGrant = useSmtBar ? std::min<int>(256, static_cast<int>(topo.hwSmtCpus.size())) : physGrant;
+                /* When Dist-BAR is active on a >=8-core die, reserve 1 core for MpiCommBroker + feeder/bridge threads! */
+                if (barTeam.size() >= 2u && !useSmtBar && barGrant >= 8) {
+                    barGrant -= 1;
+                }
                 grant.granted_threads = barGrant;
                 const auto &barCpus   = useSmtBar ? topo.hwSmtCpus : topo.physCpus;
                 grant.num_cpus        = std::min<int>(256, static_cast<int>(barCpus.size()));
@@ -2675,7 +2819,8 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
         }
     }
 
-    const MpiRankCpuTopology topo = discoverRankTopology(nodeLocalRank, nodeLocalSize, nodeCores, reserveBrokerCore);
+    const MpiRankCpuTopology topo = discoverRankTopology(nodeLocalRank, nodeLocalSize, nodeCores,
+                                                         reserveBrokerCore, mpi.node_comm());
     const int effNodeCores = std::max(1, std::min(nodeCores, topo.nodePhysCores));
     const int maxConsCores = (opts.consCores > 0) ? std::min(opts.consCores, effNodeCores) : effNodeCores;
     const int rankConsCap  = std::max(1, std::min(maxConsCores, topo.numPhys));
@@ -2909,7 +3054,9 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
     const bool forceLevel1  = (std::getenv("RC_MPI_FORCE_L1") != nullptr && std::getenv("RC_MPI_FORCE_L1")[0] == '1');
     const bool forceLevel2  = (std::getenv("RC_MPI_FORCE_L2") != nullptr && std::getenv("RC_MPI_FORCE_L2")[0] == '1');
     const bool needUnmask   = (config.unmaskAction != "none" && !config.unmaskAction.empty());
-    uint32_t maxBarHelpers  = 32u;
+    uint32_t maxBarHelpers  = (nodeLocalSize >= 8)
+                                  ? static_cast<uint32_t>(std::min<int>(15, nodeLocalSize - 1))
+                                  : 32u;
     if (const char *bhEnv = std::getenv("RC_MPI_DIST_BAR_MAX_HELPERS"); bhEnv && bhEnv[0] != '\0') {
         maxBarHelpers = static_cast<uint32_t>(std::clamp<int>(std::atoi(bhEnv), 1, static_cast<int>(kMaxBarHelpers)));
     }
@@ -2937,6 +3084,10 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
         }
         if (const char *saEnv = std::getenv("RC_MPI_STOP_AFTER_ANC")) {
             ccfg.stopAfterAnc = static_cast<uint32_t>(std::max(0, std::atoi(saEnv)));
+        }
+        if (const char *bwEnv = std::getenv("RC_BAR_WAIT_MAX_SEC"); bwEnv && bwEnv[0] != '\0') {
+            double v = std::atof(bwEnv);
+            if (v >= 0.0) ccfg.barWaitMaxSec = v;
         }
         coord->init(plan, leafCoordPairs, ccfg);
 
@@ -3136,7 +3287,9 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
         while (p < errBytes.size()) {
             size_t nl = errBytes.find('\n', p);
             if (nl == std::string::npos) nl = errBytes.size();
-            if (errBytes.compare(p, 19, "[M::rc_cons_timing]") == 0) {
+            if (errBytes.compare(p, 19, "[M::rc_cons_timing]") == 0 ||
+                errBytes.compare(p, 18, "[M::rc_bar_timing]") == 0 ||
+                errBytes.compare(p, 19, "[M::rc_chal_append]") == 0) {
                 logMsg(errBytes.substr(p, nl - p));
             }
             p = nl + 1;
@@ -3163,6 +3316,15 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
             }
         }
     };
+
+    /* Exchange physical node IDs across all ranks once at startup so intra-node Dist-BAR
+     * skips single-threaded ZSTD compression and transfers raw frames over shared-memory MPI! */
+    const int selfNodeId = mpi.node_id();
+    std::vector<int> rankNodeIds(static_cast<size_t>(std::max(1, W)), selfNodeId);
+    if (W > 1) {
+        int myNid = selfNodeId;
+        MPI_Allgather(&myNid, 1, MPI_INT, rankNodeIds.data(), 1, MPI_INT, MPI_COMM_WORLD);
+    }
 
     MpiCommBroker broker(R, W, coord.get(), onGcEvent);
 
@@ -3195,7 +3357,8 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
         fs::create_directories(ancDir);
 
         /* 1. Merge & optionally invert outgroup PAFs completely in-process (zero fork!) */
-        const int chainT = std::max(1, std::min(18, rankConsCap));
+        const double tPre0 = nowSec();
+        const int chainT = std::max(1, rankConsCap);
         std::vector<std::string> ogPafBuffers;
         ogPafBuffers.reserve(ogStagePafs.size());
         for (auto &stVec : ogStagePafs) {
@@ -3218,6 +3381,7 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
             }
             ogPafBuffers.push_back(std::move(mergedOg));
         }
+        const double tAfterInv = nowSec();
 
         /* 2. Exact Mode 1A chaining/tiling/trimming/filtering */
         std::string chainedFinalPaf;
@@ -3244,10 +3408,49 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                 }
             }
 
-            std::string chainedIg = runChainAlignmentsGroupMpi(
-                ingroupPairPafs, true, config, bins, ancDir, "ig", chainT, topo.physCpus);
-            std::string chainedOg = runChainAlignmentsGroupMpi(
-                ogPafBuffers, false, config, bins, ancDir, "og", chainT, topo.physCpus);
+            std::string chainedIg;
+            std::string chainedOg;
+            size_t igBytes = 0, ogBytes = 0;
+            for (const auto &s : ingroupPairPafs) igBytes += s.size();
+            for (const auto &s : ogPafBuffers)    ogBytes += s.size();
+            if (igBytes > 0 && ogBytes > 0 && chainT >= 4 && topo.physCpus.size() >= 4u) {
+                /* Run independent ingroup & outgroup chaining (including single-threaded paffy split_file)
+                 * concurrently on strictly disjoint CPU halves of the local NUMA die, capping per-side
+                 * threads to <=12 so glibc malloc inside paf_parse avoids 37-thread arena lock collapse! */
+                const int halfCpus = static_cast<int>(topo.physCpus.size() / 2u);
+                const int igT = std::max(2, std::min(12, halfCpus));
+                const int ogT = std::max(2, std::min(12, static_cast<int>(topo.physCpus.size()) - halfCpus));
+                const size_t splitIdx = static_cast<size_t>(halfCpus);
+                std::vector<int> igCpus(topo.physCpus.begin(), topo.physCpus.begin() + static_cast<ptrdiff_t>(splitIdx));
+                std::vector<int> ogCpus(topo.physCpus.begin() + static_cast<ptrdiff_t>(splitIdx), topo.physCpus.end());
+                std::string ogErr;
+                std::thread ogTh([&]() {
+                    try {
+                        pinCurrentThreadCpus(ogCpus);
+                        chainedOg = runChainAlignmentsGroupMpi(
+                            ogPafBuffers, false, config, bins, ancDir, "og", ogT, ogCpus);
+                    } catch (const std::exception &e) {
+                        ogErr = e.what();
+                    }
+                });
+                std::string igErr;
+                try {
+                    pinCurrentThreadCpus(igCpus);
+                    chainedIg = runChainAlignmentsGroupMpi(
+                        ingroupPairPafs, true, config, bins, ancDir, "ig", igT, igCpus);
+                } catch (const std::exception &e) {
+                    igErr = e.what();
+                }
+                ogTh.join();
+                pinCurrentThreadCpus(topo.physCpus);
+                if (!igErr.empty()) throw std::runtime_error(igErr);
+                if (!ogErr.empty()) throw std::runtime_error(ogErr);
+            } else {
+                chainedIg = runChainAlignmentsGroupMpi(
+                    ingroupPairPafs, true, config, bins, ancDir, "ig", chainT, topo.physCpus);
+                chainedOg = runChainAlignmentsGroupMpi(
+                    ogPafBuffers, false, config, bins, ancDir, "og", chainT, topo.physCpus);
+            }
 
             for (auto &s : ingroupPairPafs) { s.clear(); s.shrink_to_fit(); }
             ogPafBuffers.clear();
@@ -3297,6 +3500,7 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
         }
 
         /* 3. Fused in-process `trimOutgroups` + `upconvert` (ZERO subprocess fork()!) */
+        const double tAfterChain = nowSec();
         std::unordered_map<std::string, std::string> subSeqMap;
         for (const auto &ig : sp.ingroups) {
             auto itEf = effectiveIgFa.find(ig);
@@ -3304,6 +3508,7 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
         }
         for (const auto &og : sp.outgroups) subSeqMap[og] = seqPathOf(og).string();
 
+        std::vector<fs::path> trimmedOgFiles;
         if (!sp.outgroups.empty() && config.trimOutgroups) {
             std::vector<std::string> ogInStrs, ogOutStrs;
             std::vector<const char *> ogInPtrs, ogOutPtrs;
@@ -3313,6 +3518,7 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                 const std::string &ogName = sp.outgroups[oi];
                 ogInStrs.push_back(subSeqMap.at(ogName));
                 fs::path tOg = ancDir / ("og_" + std::to_string(oi) + ".trim.fa");
+                trimmedOgFiles.push_back(tOg);
                 ogOutStrs.push_back(tOg.string());
                 subSeqMap[ogName] = tOg.string();
             }
@@ -3332,8 +3538,9 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
             chainedFinalPaf.assign(upBuf ? upBuf : "", upLen);
             std::free(upBuf);
         }
+        const double tAfterTrim = nowSec();
 
-        /* 4. Split primary / secondary / constraint PAFs for `rabbit-consolidated` */
+        /* 4. Split primary / secondary / constraint PAFs in parallel across all local cores + large contiguous fwrite! */
         fs::path primPaf = ancDir / (sp.eventName + "_primary.paf");
         fs::path secPaf  = ancDir / (sp.eventName + "_secondary.paf");
         fs::path conPaf  = ancDir / (sp.eventName + "_constraint.paf");
@@ -3341,31 +3548,75 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                             config.useMultifurcationPairSecondaries(sp.ingroups.size());
         bool hasConstraints = false;
         {
+            const size_t totalSz = chainedFinalPaf.size();
+            const size_t nSplitParts = (chainT > 1 && totalSz >= (8ULL << 20))
+                                           ? std::min<size_t>(static_cast<size_t>(chainT),
+                                                              std::max<size_t>(1u, totalSz / (4ULL << 20)))
+                                           : 1u;
+            std::vector<size_t> sBounds(nSplitParts + 1u, 0);
+            sBounds[0] = 0;
+            sBounds[nSplitParts] = totalSz;
+            const char *basePtr = chainedFinalPaf.data();
+            for (size_t c = 1; c < nSplitParts; ++c) {
+                size_t pos = (totalSz / nSplitParts) * c;
+                if (pos < sBounds[c - 1]) pos = sBounds[c - 1];
+                if (pos < totalSz) {
+                    const void *nl = std::memchr(basePtr + pos, '\n', totalSz - pos);
+                    pos = nl ? static_cast<size_t>((static_cast<const char *>(nl) - basePtr) + 1) : totalSz;
+                }
+                sBounds[c] = pos;
+            }
+            std::vector<std::string> primChunks(nSplitParts);
+            std::vector<std::string> secChunks(nSplitParts);
+            std::vector<std::string> conChunks(nSplitParts);
+            std::vector<uint8_t> partHasCon(nSplitParts, 0);
+
+            #pragma omp parallel for num_threads(static_cast<int>(nSplitParts)) schedule(static, 1) if(nSplitParts > 1)
+            for (size_t c = 0; c < nSplitParts; ++c) {
+                const char *p = basePtr + sBounds[c];
+                const char *end = basePtr + sBounds[c + 1];
+                std::string &pOut = primChunks[c];
+                std::string &sOut = secChunks[c];
+                std::string &cOut = conChunks[c];
+                pOut.reserve(static_cast<size_t>(end - p));
+                while (p < end) {
+                    const char *nl = static_cast<const char *>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
+                    const char *le = nl ? (nl + 1) : end;
+                    const size_t len = static_cast<size_t>(le - p);
+                    std::string_view sv(p, len);
+                    bool isCon = false;
+                    size_t ctPos = sv.find("\tct:i:1");
+                    while (ctPos != std::string_view::npos) {
+                        const size_t after = ctPos + 7u;
+                        if (after < len && (sv[after] == '\t' || sv[after] == '\n' || sv[after] == '\r')) {
+                            isCon = true;
+                            break;
+                        }
+                        ctPos = sv.find("\tct:i:1", ctPos + 1u);
+                    }
+                    if (isCon) {
+                        cOut.append(p, len);
+                        partHasCon[c] = 1;
+                    } else if (sv.find("tp:A:S") != std::string_view::npos) {
+                        if (useSec) sOut.append(p, len);
+                    } else {
+                        pOut.append(p, len);
+                    }
+                    p = le;
+                }
+            }
+
+            for (uint8_t hc : partHasCon) { if (hc) { hasConstraints = true; break; } }
             FILE *fpPrim = std::fopen(primPaf.c_str(), "wb");
             FILE *fpSec  = useSec ? std::fopen(secPaf.c_str(), "wb") : nullptr;
-            FILE *fpCon  = nullptr;
-
-            const char *p = chainedFinalPaf.data();
-            const char *end = p + chainedFinalPaf.size();
-            while (p < end) {
-                const char *nl = static_cast<const char *>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
-                const char *le = nl ? (nl + 1) : end;
-                size_t len = static_cast<size_t>(le - p);
-                std::string_view sv(p, len);
-                bool isSec = (sv.find("tp:A:S") != std::string_view::npos);
-                bool isCon = (sv.find("\tct:i:1\t") != std::string_view::npos ||
-                              sv.find("\tct:i:1\n") != std::string_view::npos ||
-                              sv.find("\tct:i:1\r") != std::string_view::npos);
-                if (isCon) {
-                    if (!fpCon) fpCon = std::fopen(conPaf.c_str(), "wb");
-                    std::fwrite(p, 1, len, fpCon);
-                    hasConstraints = true;
-                } else if (isSec) {
-                    if (fpSec) std::fwrite(p, 1, len, fpSec);
-                } else {
-                    std::fwrite(p, 1, len, fpPrim);
-                }
-                p = le;
+            FILE *fpCon  = hasConstraints ? std::fopen(conPaf.c_str(), "wb") : nullptr;
+            for (size_t c = 0; c < nSplitParts; ++c) {
+                if (!primChunks[c].empty()) std::fwrite(primChunks[c].data(), 1, primChunks[c].size(), fpPrim);
+                if (fpSec && !secChunks[c].empty()) std::fwrite(secChunks[c].data(), 1, secChunks[c].size(), fpSec);
+                if (fpCon && !conChunks[c].empty()) std::fwrite(conChunks[c].data(), 1, conChunks[c].size(), fpCon);
+                std::string().swap(primChunks[c]);
+                std::string().swap(secChunks[c]);
+                std::string().swap(conChunks[c]);
             }
             std::fclose(fpPrim);
             if (fpSec) std::fclose(fpSec);
@@ -3373,6 +3624,7 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
         }
         chainedFinalPaf.clear();
         chainedFinalPaf.shrink_to_fit();
+        const double tAfterSplit = nowSec();
 
         uint64_t maxGBytes = 0;
         for (const auto &kv : subSeqMap) {
@@ -3466,11 +3718,20 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                                             ? std::function<void()>(publishRefNow)
                                             : std::function<void()>{};
 
+        /* Release rank-local LASTZ FASTA LRU cache & glibc arena pages before `consolidated`
+         * so CAF/BAR/REF/CHAL get maximum local NUMA-die DDR headroom (avoids cross-socket spill!). */
+        if (!isLevel1) {
+            genomeCache.clear();
+        }
+        rcReleaseHeapToOs();
+
+        const double tCons0 = nowSec();
         size_t actualBarTeamSize = 1u;
         std::string consErrBytes = runUnifiedConsolidatedZygote(
-            consCmd, ancDir.string(), cfgXml, ancIdx, R,
+            consCmd, ancDir.string(), cfgXml, ancIdx, R, selfNodeId, rankNodeIds,
             canDistBar, maxBarHelpers, availPeers, topo, rankConsCap,
             alignEngine, broker, /*overlapWithAlign=*/true, earlyCb, actualBarTeamSize);
+        const double tCons1 = nowSec();
         const bool useDistBar = (actualBarTeamSize >= 2u);
         forwardConsTiming(consErrBytes);
 
@@ -3479,25 +3740,57 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
             publishRefNow();
         }
 
+        /* Immediately purge consumed /dev/shm inputs (primary/secondary PAF + trimmed outgroups ~4-5 GiB)
+         * and release heap BEFORE CHAL build so CHAL allocates on local NUMA-die DDR! */
+        {
+            std::error_code rmEc;
+            fs::remove(primPaf, rmEc);
+            fs::remove(secPaf, rmEc);
+            fs::remove(conPaf, rmEc);
+            for (const auto &tog : trimmedOgFiles) fs::remove(tog, rmEc);
+            rcReleaseHeapToOs();
+        }
+
         /* 6. P1 Pipelined Shard Build: parse .c2h/.fa directly from /dev/shm and commit ZSTD-3 `.chal`
          *    shard in parallel across worker ranks (5x less Lustre write traffic; zero post-DAG .c2h re-parse!).
          *    When both --shardSubtrees and monolithic HAL are requested, the same shard serves both! */
+        const double tChal0 = nowSec();
+        double tChalSave0 = tChal0;
         if (!effectiveShardDir.empty() || wantMonolithicHal) {
             fs::path nwTmp = ancDir / (sp.eventName + ".nw");
             writeBytesToFile(nwTmp.string(), sp.unscaledHalSubtreeNewick.data(), sp.unscaledHalSubtreeNewick.size());
             chal::ChalAlignment shardAln;
             chal::appendCactusSubtree(shardAln, outC2h.string(), outC2hFa.string(),
                                       nwTmp.string(), sp.outgroups, rankConsCap);
+            {
+                /* Immediately unlink ~9.5 GiB .c2h + .c2h.fa from /dev/shm before ZSTD shard save! */
+                std::error_code rmEc;
+                fs::remove(outC2h, rmEc);
+                fs::remove(outC2hFa, rmEc);
+                fs::remove(nwTmp, rmEc);
+            }
             if (sp.eventName == plan.rootEvent) {
                 shardAln.metaData["CACTUS_COMMIT"] = "94b1d5b6";
                 shardAln.metaData["CACTUS_CONFIG"] = base64Encode(serializeXml(*config.root));
             }
+            tChalSave0 = nowSec();
             fs::path shardDst = monoShardPathOf(sp.eventName);
             fs::create_directories(shardDst.parent_path());
             fs::path shardTmp = shardDst;
             shardTmp += ".tmp.r" + std::to_string(R);
             shardAln.save(shardTmp.string(), false, rankConsCap, 3);
             fs::rename(shardTmp, shardDst);
+        }
+        const double tChal1 = nowSec();
+        if (consTimingOn) {
+            char wbuf[512];
+            std::snprintf(wbuf, sizeof(wbuf),
+                          "[M::rc_wrap_timing] {\"event\":\"%s\",\"og_inv_s\":%.2f,\"chain_s\":%.2f,"
+                          "\"trim_up_s\":%.2f,\"split_w_s\":%.2f,\"cons_proc_s\":%.2f,\"chal_build_s\":%.2f,\"chal_save_s\":%.2f}",
+                          sp.eventName.c_str(), tAfterInv - tPre0, tAfterChain - tAfterInv,
+                          tAfterTrim - tAfterChain, tAfterSplit - tAfterTrim, tCons1 - tCons0,
+                          tChalSave0 - tChal0, tChal1 - tChalSave0);
+            logMsg(wbuf);
         }
 
         /* 7. Commit atomic ancestor checkpoint `.done` and delete temporary scratch + PAF shards! */
@@ -3545,6 +3838,24 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
             uint32_t warmTgtEv = kNoEventId;
             uint32_t warmChA   = 0u;
 
+            auto resolveEffIgPath = [&](const AncestorSubproblem &sp, size_t igSlot, uint16_t customMask) -> std::string {
+                const std::string &igName = sp.ingroups[igSlot];
+                if (!needUnmask) return seqPathOf(igName).string();
+                if (igSlot < 16u) {
+                    return ((customMask & static_cast<uint16_t>(1u << igSlot)) != 0u)
+                               ? unmaskFaPathOf(sp.eventName, igName).string()
+                               : seqPathOf(igName).string();
+                }
+                return unmaskFaPathOf(sp.eventName, igName).string();
+            };
+            auto resolveEffIgByName = [&](const AncestorSubproblem &sp, const std::string &evName, uint16_t customMask) -> std::string {
+                if (!needUnmask) return seqPathOf(evName).string();
+                for (size_t k = 0; k < sp.ingroups.size(); ++k) {
+                    if (sp.ingroups[k] == evName) return resolveEffIgPath(sp, k, customMask);
+                }
+                return unmaskFaPathOf(sp.eventName, evName).string();
+            };
+
             for (;;) {
                 RcCtrlMsg pull{};
                 pull.type = kCtrlPullWork;
@@ -3583,24 +3894,36 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                     const uint32_t k  = task.b;
                     const auto &sp = plan.subproblemsPostOrder[ai];
                     const std::string &igName = sp.ingroups[k];
+                    const std::string origFa  = seqPathOf(igName).string();
                     fs::path umDir = rankLocalTmp / ("um_" + sp.eventName + "_" + igName);
                     std::string umOut = maybeUnmaskIngroupFasta(
-                        igName, seqPathOf(igName).string(), config, umDir.string(), std::max(1, topo.numPhys));
-                    fs::path dstUm = unmaskFaPathOf(sp.eventName, igName);
-                    if (umOut == seqPathOf(igName).string()) {
-                        std::string raw = slurpFile(umOut);
-                        writeFileAtomic(dstUm, raw.data(), raw.size(), R);
+                        igName, origFa, config, umDir.string(), std::max(1, topo.numPhys));
+                    uint16_t hasCustom = 0u;
+                    uint32_t nCh       = 0u;
+                    if (umOut == origFa && k < 16u) {
+                        /* Zero-copy unmask: 0 triggers -> reuse canonical seqPathOf(igName) & its chunk count
+                         * without writing duplicate ~1.1 GB FASTA to shared storage or splitting TargetIndex cache! */
+                        hasCustom = 0u;
+                        nCh       = 0u;
                     } else {
-                        publishFileAtomic(umOut, dstUm, R);
+                        hasCustom = 1u;
+                        fs::path dstUm = unmaskFaPathOf(sp.eventName, igName);
+                        if (umOut == origFa) {
+                            std::string raw = slurpFile(umOut);
+                            writeFileAtomic(dstUm, raw.data(), raw.size(), R);
+                        } else {
+                            publishFileAtomic(umOut, dstUm, R);
+                        }
+                        nCh = countFastaChunksFile(dstUm.string(), config.chunkSize, config.overlapSize);
                     }
                     std::error_code ec;
                     fs::remove_all(umDir, ec);
-                    uint32_t nCh = countFastaChunksFile(dstUm.string(), config.chunkSize, config.overlapSize);
                     RcCtrlMsg dn{};
-                    dn.type = kCtrlUnmaskDone;
-                    dn.a    = ai;
-                    dn.b    = k;
-                    dn.c    = nCh;
+                    dn.type  = kCtrlUnmaskDone;
+                    dn.flags = hasCustom;
+                    dn.a     = ai;
+                    dn.b     = k;
+                    dn.c     = nCh;
                     broker.sendCtrl(dn);
                 } else if (task.type == kCtrlAssignBatch) {
                     const uint32_t batchId  = task.a;
@@ -3621,8 +3944,8 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                     if (isIg) {
                         const auto &pr = sp.ingroupPairs[slotIdx];
                         dist    = pr.distance;
-                        tgtPath = needUnmask ? unmaskFaPathOf(sp.eventName, pr.eventA).string() : seqPathOf(pr.eventA).string();
-                        qryPath = needUnmask ? unmaskFaPathOf(sp.eventName, pr.eventB).string() : seqPathOf(pr.eventB).string();
+                        tgtPath = resolveEffIgByName(sp, pr.eventA, task.flags);
+                        qryPath = resolveEffIgByName(sp, pr.eventB, task.flags);
                     } else {
                         const std::string &igName = sp.ingroups[slotIdx];
                         const auto &spec = sp.ingroupOutgroupChains.at(igName)[ogStage];
@@ -3631,9 +3954,9 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                             tgtPath = seqPathOf(allEventNames[tgtEv]).string();
                             qryPath = (qryEv == kSubseqEventId)
                                           ? ogSubseqPath(sp.eventName, slotIdx, ogStage).string()
-                                          : (needUnmask ? unmaskFaPathOf(sp.eventName, igName).string() : seqPathOf(igName).string());
+                                          : resolveEffIgPath(sp, slotIdx, task.flags);
                         } else {
-                            tgtPath = needUnmask ? unmaskFaPathOf(sp.eventName, igName).string() : seqPathOf(igName).string();
+                            tgtPath = resolveEffIgPath(sp, slotIdx, task.flags);
                             qryPath = seqPathOf(allEventNames[qryEv]).string();
                         }
                     }
@@ -3673,23 +3996,33 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                     const uint32_t stage      = task.c;
                     const uint32_t numBatches = task.d;
                     const auto &sp            = plan.subproblemsPostOrder[ancIdx];
-                    const std::string &igName = sp.ingroups[ogSlot];
 
                     std::vector<std::string> parts(numBatches);
-                    size_t tot = 0;
+                    std::string rdErr;
+                    const int rdT = std::max(1, std::min<int>(topo.numPhys, static_cast<int>(numBatches)));
+                    #pragma omp parallel for num_threads(rdT) schedule(dynamic, 1) if(rdT > 1)
                     for (uint32_t b = 0; b < numBatches; ++b) {
-                        fs::path bp = pairBatchPafPath(sp.eventName, false, ogSlot, stage, b);
-                        parts[b] = readZstdFile(bp);
-                        tot += parts[b].size();
-                        std::error_code ec;
-                        fs::remove(bp, ec);
+                        try {
+                            fs::path bp = pairBatchPafPath(sp.eventName, false, ogSlot, stage, b);
+                            parts[b] = readZstdFile(bp);
+                            std::error_code ec;
+                            fs::remove(bp, ec);
+                        } catch (const std::exception &e) {
+                            #pragma omp critical
+                            {
+                                if (rdErr.empty()) rdErr = e.what();
+                            }
+                        }
                     }
+                    if (!rdErr.empty()) throw std::runtime_error(rdErr);
+                    size_t tot = 0;
+                    for (const auto &s : parts) tot += s.size();
                     std::string combined;
                     combined.reserve(tot);
                     for (auto &s : parts) { combined += s; s.clear(); }
                     parts.clear();
 
-                    const int helperT = std::max(1, std::min(18, topo.numPhys));
+                    const int helperT = std::max(1, topo.numPhys);
                     std::string mapped = combined;
                     for (uint32_t d = 0; d < stage && !mapped.empty(); ++d) {
                         mapped = dechunkQueryOnlyMemMpi(mapped, helperT);
@@ -3701,7 +4034,7 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                     uint32_t nextSubChunks = 0u;
                     if (stage + 1u < sp.outgroups.size()) {
                         std::string prevQPath = (stage == 0)
-                                                    ? (needUnmask ? unmaskFaPathOf(sp.eventName, igName).string() : seqPathOf(igName).string())
+                                                    ? resolveEffIgPath(sp, ogSlot, task.flags)
                                                     : ogSubseqPath(sp.eventName, ogSlot, stage).string();
                         char *subBuf = nullptr;
                         size_t subLen = 0;
@@ -3786,7 +4119,7 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                             pr.distance);
                     }
 
-                    const int helperT = std::max(1, std::min(18, topo.numPhys));
+                    const int helperT = std::max(1, topo.numPhys);
                     for (size_t ki = 0; ki < sp.ingroups.size(); ++ki) {
                         const std::string &igName = sp.ingroups[ki];
                         if (sp.outgroups.empty()) continue;
@@ -3861,7 +4194,11 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                 } else if (task.type == kCtrlAssignBarHelper) {
                     const uint32_t ancIdx    = task.a;
                     const int      ownerRank = static_cast<int>(task.b);
-                    runHelperDistBarZygote(ownerRank, ancIdx, bins, rankLocalTmp, rankConsCap, topo.physCpus, broker);
+                    const bool     ownerSameNode = (ownerRank >= 0 &&
+                                                    static_cast<size_t>(ownerRank) < rankNodeIds.size() &&
+                                                    rankNodeIds[static_cast<size_t>(ownerRank)] == selfNodeId);
+                    runHelperDistBarZygote(ownerRank, ownerSameNode, ancIdx, bins, rankLocalTmp,
+                                           rankConsCap, topo.physCpus, broker);
                     RcCtrlMsg dn{};
                     dn.type = kCtrlBarHelperDone;
                     dn.a    = ancIdx;
@@ -3937,30 +4274,29 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                         static_cast<uint32_t>(task.u1 >> 32), static_cast<uint32_t>(task.u1 & 0xFFFFFFFFULL)
                     };
 
-                    /* Load Level-2 ZSTD PAF shards in exact deterministic order & immediately unlink! */
-                    std::vector<std::string> ingroupPairPafs(sp.ingroupPairs.size());
+                    /* Load Level-2 ZSTD PAF shards in parallel across local cores, then concatenate in exact deterministic order! */
+                    struct PafLoadItem {
+                        bool     isIg   = true;
+                        size_t   slot   = 0;
+                        size_t   stage  = 0;
+                        fs::path path;
+                    };
+                    std::vector<PafLoadItem> loadItems;
                     for (size_t pi = 0; pi < sp.ingroupPairs.size(); ++pi) {
                         uint32_t nb = (pi < 4u) ? igBatches[pi] : 0u;
-                        std::string &dst = ingroupPairPafs[pi];
                         if (nb > 0) {
                             for (uint32_t b = 0; b < nb; ++b) {
-                                fs::path bp = pairBatchPafPath(sp.eventName, true, static_cast<uint32_t>(pi), 0u, b);
-                                dst += readZstdFile(bp);
-                                std::error_code ec;
-                                fs::remove(bp, ec);
+                                loadItems.push_back({true, pi, 0u, pairBatchPafPath(sp.eventName, true, static_cast<uint32_t>(pi), 0u, b)});
                             }
                         } else if (pi >= 4u) {
                             for (uint32_t b = 0;; ++b) {
                                 fs::path bp = pairBatchPafPath(sp.eventName, true, static_cast<uint32_t>(pi), 0u, b);
                                 std::error_code ec;
                                 if (!fs::is_regular_file(bp, ec)) break;
-                                dst += readZstdFile(bp);
-                                fs::remove(bp, ec);
+                                loadItems.push_back({true, pi, 0u, std::move(bp)});
                             }
                         }
                     }
-
-                    std::vector<std::vector<std::string>> ogStagePafs(sp.ingroups.size());
                     for (size_t ki = 0; ki < sp.ingroups.size(); ++ki) {
                         if (sp.outgroups.empty()) continue;
                         const uint32_t nStages = (ki < 8u)
@@ -3971,28 +4307,83 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                                 fs::path mp = ogStageMergedPath(sp.eventName, static_cast<uint32_t>(ki), s);
                                 std::error_code ec;
                                 if (fs::is_regular_file(mp, ec)) {
-                                    ogStagePafs[ki].push_back(readZstdFile(mp));
-                                    fs::remove(mp, ec);
+                                    loadItems.push_back({false, ki, s, std::move(mp)});
                                 }
                             }
                         } else {
                             for (uint32_t s = 0; s < sp.outgroups.size(); ++s) {
-                                std::string stBuf;
                                 for (uint32_t b = 0;; ++b) {
                                     fs::path bp = pairBatchPafPath(sp.eventName, false, static_cast<uint32_t>(ki), s, b);
                                     std::error_code ec;
                                     if (!fs::is_regular_file(bp, ec)) break;
-                                    stBuf += readZstdFile(bp);
-                                    fs::remove(bp, ec);
+                                    loadItems.push_back({false, ki, s, std::move(bp)});
                                 }
-                                if (!stBuf.empty()) ogStagePafs[ki].push_back(std::move(stBuf));
                             }
                         }
                     }
 
+                    const size_t nLoad = loadItems.size();
+                    std::vector<std::string> loadedBufs(nLoad);
+                    std::string loadErr;
+                    const int loadT = std::max(1, std::min<int>(rankConsCap, static_cast<int>(nLoad)));
+                    #pragma omp parallel for num_threads(loadT) schedule(dynamic, 1) if(loadT > 1)
+                    for (size_t li = 0; li < nLoad; ++li) {
+                        try {
+                            loadedBufs[li] = readZstdFile(loadItems[li].path);
+                            std::error_code ec;
+                            fs::remove(loadItems[li].path, ec);
+                        } catch (const std::exception &e) {
+                            #pragma omp critical
+                            {
+                                if (loadErr.empty()) loadErr = e.what();
+                            }
+                        }
+                    }
+                    if (!loadErr.empty()) throw std::runtime_error(loadErr);
+
+                    std::vector<std::string> ingroupPairPafs(sp.ingroupPairs.size());
+                    std::vector<size_t> igTot(sp.ingroupPairs.size(), 0);
+                    for (size_t li = 0; li < nLoad; ++li) {
+                        if (loadItems[li].isIg) igTot[loadItems[li].slot] += loadedBufs[li].size();
+                    }
+                    for (size_t pi = 0; pi < sp.ingroupPairs.size(); ++pi) ingroupPairPafs[pi].reserve(igTot[pi]);
+
+                    std::vector<std::vector<std::string>> ogStagePafs(sp.ingroups.size());
+                    if (!config.trimIngroups) {
+                        for (size_t ki = 0; ki < sp.ingroups.size(); ++ki) {
+                            if (!sp.outgroups.empty()) ogStagePafs[ki].resize(sp.outgroups.size());
+                        }
+                    }
+                    for (size_t li = 0; li < nLoad; ++li) {
+                        if (loadItems[li].isIg) {
+                            ingroupPairPafs[loadItems[li].slot] += loadedBufs[li];
+                        } else if (config.trimIngroups) {
+                            ogStagePafs[loadItems[li].slot].push_back(std::move(loadedBufs[li]));
+                        } else {
+                            ogStagePafs[loadItems[li].slot][loadItems[li].stage] += loadedBufs[li];
+                        }
+                        std::string().swap(loadedBufs[li]);
+                    }
+                    if (!config.trimIngroups) {
+                        for (auto &vec : ogStagePafs) {
+                            vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                                     [](const std::string &s) { return s.empty(); }),
+                                      vec.end());
+                        }
+                    }
+
                     std::unordered_map<std::string, std::string> efMap;
-                    for (const auto &ig : sp.ingroups) {
-                        efMap[ig] = needUnmask ? unmaskFaPathOf(sp.eventName, ig).string() : seqPathOf(ig).string();
+                    for (size_t ki = 0; ki < sp.ingroups.size(); ++ki) {
+                        const std::string &ig = sp.ingroups[ki];
+                        if (!needUnmask) {
+                            efMap[ig] = seqPathOf(ig).string();
+                        } else if (ki < 16u) {
+                            efMap[ig] = ((task.flags & static_cast<uint16_t>(1u << ki)) != 0u)
+                                            ? unmaskFaPathOf(sp.eventName, ig).string()
+                                            : seqPathOf(ig).string();
+                        } else {
+                            efMap[ig] = unmaskFaPathOf(sp.eventName, ig).string();
+                        }
                     }
 
                     uint32_t refChunks = 1u;
@@ -4246,6 +4637,7 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                     ::close(dstFd);
                     throw;
                 }
+                (void)::fsync(dstFd);
                 if (::close(dstFd) != 0) {
                     throw std::runtime_error("Rank " + std::to_string(R) + " close failed on " + outHalTmp.string());
                 }

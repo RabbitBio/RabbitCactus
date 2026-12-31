@@ -5,8 +5,10 @@
 #include "sonLib.h"
 #include "blockMLString.h"
 
-#if defined(__AVX2__)
+#if defined(__AVX2__) && defined(__x86_64__)
 #include <immintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_SVE)
+#include <arm_sve.h>
 #endif
 
 // OpenMP
@@ -461,11 +463,11 @@ static int sortByEventPtr(const void *a, const void *b) {
     return sortByEvent(s1, s2);
 }
 
-#if !defined(__AVX2__) && defined(__GNUC__) && !defined(__clang__)
+#if !(defined(__AVX2__) && defined(__x86_64__)) && defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("fp-contract=off")))
 #endif
 static double *transformBaseProbsFast(double *baseProbs, int64_t length, const PhyloNodeFast *fast) {
-#if defined(__AVX2__)
+#if defined(__AVX2__) && defined(__x86_64__)
     __m256d c0 = _mm256_loadu_pd(fast->col[0]);
     __m256d c1 = _mm256_loadu_pd(fast->col[1]);
     __m256d c2 = _mm256_loadu_pd(fast->col[2]);
@@ -479,6 +481,73 @@ static double *transformBaseProbsFast(double *baseProbs, int64_t length, const P
         acc = _mm256_add_pd(acc, _mm256_mul_pd(c2, _mm256_set1_pd(p[2])));
         acc = _mm256_add_pd(acc, _mm256_mul_pd(c3, _mm256_set1_pd(p[3])));
         _mm256_storeu_pd(p, acc);
+    }
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_SVE)
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+    int64_t i = 0;
+    if (svcntd() >= 8u && length >= 2) {
+        const svbool_t pg8 = svwhilelt_b64((int64_t)0, (int64_t)8);
+        double c0_8[8], c1_8[8], c2_8[8], c3_8[8];
+        for (int r = 0; r < 4; r++) {
+            c0_8[r] = c0_8[r + 4] = fast->col[0][r];
+            c1_8[r] = c1_8[r + 4] = fast->col[1][r];
+            c2_8[r] = c2_8[r + 4] = fast->col[2][r];
+            c3_8[r] = c3_8[r + 4] = fast->col[3][r];
+        }
+        const svfloat64_t vc0 = svld1_f64(pg8, c0_8);
+        const svfloat64_t vc1 = svld1_f64(pg8, c1_8);
+        const svfloat64_t vc2 = svld1_f64(pg8, c2_8);
+        const svfloat64_t vc3 = svld1_f64(pg8, c3_8);
+        static const uint64_t idx0_a[8] = {0, 0, 0, 0, 4, 4, 4, 4};
+        static const uint64_t idx1_a[8] = {1, 1, 1, 1, 5, 5, 5, 5};
+        static const uint64_t idx2_a[8] = {2, 2, 2, 2, 6, 6, 6, 6};
+        static const uint64_t idx3_a[8] = {3, 3, 3, 3, 7, 7, 7, 7};
+        const svuint64_t vi0 = svld1_u64(pg8, idx0_a);
+        const svuint64_t vi1 = svld1_u64(pg8, idx1_a);
+        const svuint64_t vi2 = svld1_u64(pg8, idx2_a);
+        const svuint64_t vi3 = svld1_u64(pg8, idx3_a);
+        const svfloat64_t vzero = svdup_n_f64(0.0);
+        for (; i + 2 <= length; i += 2) {
+            double *p = baseProbs + i * 4;
+            svfloat64_t vp = svld1_f64(pg8, p);
+            /* Separate svmul + svadd (NO FMA) matches stMatrix.c & AVX2 bit-for-bit in IEEE-754! */
+            svfloat64_t acc = svadd_f64_x(pg8, vzero, svmul_f64_x(pg8, vc0, svtbl_f64(vp, vi0)));
+            acc = svadd_f64_x(pg8, acc, svmul_f64_x(pg8, vc1, svtbl_f64(vp, vi1)));
+            acc = svadd_f64_x(pg8, acc, svmul_f64_x(pg8, vc2, svtbl_f64(vp, vi2)));
+            acc = svadd_f64_x(pg8, acc, svmul_f64_x(pg8, vc3, svtbl_f64(vp, vi3)));
+            svst1_f64(pg8, p, acc);
+        }
+    }
+    if (svcntd() >= 4u && i < length) {
+        const svbool_t pg4 = svwhilelt_b64((int64_t)0, (int64_t)4);
+        const svfloat64_t vc0 = svld1_f64(pg4, fast->col[0]);
+        const svfloat64_t vc1 = svld1_f64(pg4, fast->col[1]);
+        const svfloat64_t vc2 = svld1_f64(pg4, fast->col[2]);
+        const svfloat64_t vc3 = svld1_f64(pg4, fast->col[3]);
+        const svfloat64_t vzero = svdup_n_f64(0.0);
+        for (; i < length; i++) {
+            double *p = baseProbs + i * 4;
+            svfloat64_t acc = svadd_f64_x(pg4, vzero, svmul_f64_x(pg4, vc0, svdup_n_f64(p[0])));
+            acc = svadd_f64_x(pg4, acc, svmul_f64_x(pg4, vc1, svdup_n_f64(p[1])));
+            acc = svadd_f64_x(pg4, acc, svmul_f64_x(pg4, vc2, svdup_n_f64(p[2])));
+            acc = svadd_f64_x(pg4, acc, svmul_f64_x(pg4, vc3, svdup_n_f64(p[3])));
+            svst1_f64(pg4, p, acc);
+        }
+    } else {
+        for (; i < length; i++) {
+            double *p = baseProbs + i * 4;
+            double v0 = p[0], v1 = p[1], v2 = p[2], v3 = p[3];
+            for (int r = 0; r < 4; r++) {
+                double acc = 0.0;
+                acc = acc + fast->col[0][r] * v0;
+                acc = acc + fast->col[1][r] * v1;
+                acc = acc + fast->col[2][r] * v2;
+                acc = acc + fast->col[3][r] * v3;
+                p[r] = acc;
+            }
+        }
     }
 #else
 #if defined(__clang__)
@@ -502,12 +571,18 @@ static double *transformBaseProbsFast(double *baseProbs, int64_t length, const P
 
 static inline void multiplyFast(double * restrict dst, const double * restrict src, int64_t blockLength) {
     int64_t total = blockLength * 4;
-#if defined(__AVX2__)
+#if defined(__AVX2__) && defined(__x86_64__)
     int64_t j = 0;
     for (; j + 4 <= total; j += 4) {
         __m256d a = _mm256_loadu_pd(dst + j);
         __m256d b = _mm256_loadu_pd(src + j);
         _mm256_storeu_pd(dst + j, _mm256_mul_pd(a, b));
+    }
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_SVE)
+    const int64_t vl = (int64_t)svcntd();
+    for (int64_t j = 0; j < total; j += vl) {
+        svbool_t pg = svwhilelt_b64(j, total);
+        svst1_f64(pg, dst + j, svmul_f64_x(pg, svld1_f64(pg, dst + j), svld1_f64(pg, src + j)));
     }
 #else
     for (int64_t j = 0; j < total; j++) {
@@ -560,9 +635,20 @@ static double *computeBaseProbsFast(stTree *tree, Segment * const *segs, int64_t
         }
         const uint8_t *codes = segCodes + idx * blockLength;
         double *out = dpBase;
-#if defined(__AVX2__)
+#if defined(__AVX2__) && defined(__x86_64__)
         for (int64_t k = 0; k < blockLength; k++) {
             _mm256_storeu_pd(out + k * 4, _mm256_loadu_pd(fast->leafLut[codes[k]]));
+        }
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_SVE)
+        if (svcntd() >= 4u) {
+            const svbool_t pg4 = svwhilelt_b64((int64_t)0, (int64_t)4);
+            for (int64_t k = 0; k < blockLength; k++) {
+                svst1_f64(pg4, out + k * 4, svld1_f64(pg4, fast->leafLut[codes[k]]));
+            }
+        } else {
+            for (int64_t k = 0; k < blockLength; k++) {
+                memcpy(out + k * 4, fast->leafLut[codes[k]], 4 * sizeof(double));
+            }
         }
 #else
         for (int64_t k = 0; k < blockLength; k++) {
@@ -571,11 +657,29 @@ static double *computeBaseProbsFast(stTree *tree, Segment * const *segs, int64_t
 #endif
         while (++idx < numSegs && segment_getEvent(segs[idx]) == event) {
             const uint8_t *codes2 = segCodes + idx * blockLength;
-#if defined(__AVX2__)
+#if defined(__AVX2__) && defined(__x86_64__)
             for (int64_t k = 0; k < blockLength; k++) {
                 __m256d cur = _mm256_loadu_pd(out + k * 4);
                 __m256d lv = _mm256_loadu_pd(fast->leafLut[codes2[k]]);
                 _mm256_storeu_pd(out + k * 4, _mm256_mul_pd(cur, lv));
+            }
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_SVE)
+            if (svcntd() >= 4u) {
+                const svbool_t pg4 = svwhilelt_b64((int64_t)0, (int64_t)4);
+                for (int64_t k = 0; k < blockLength; k++) {
+                    svfloat64_t cur = svld1_f64(pg4, out + k * 4);
+                    svfloat64_t lv  = svld1_f64(pg4, fast->leafLut[codes2[k]]);
+                    svst1_f64(pg4, out + k * 4, svmul_f64_x(pg4, cur, lv));
+                }
+            } else {
+                for (int64_t k = 0; k < blockLength; k++) {
+                    const double *lv = fast->leafLut[codes2[k]];
+                    double *p = out + k * 4;
+                    p[0] *= lv[0];
+                    p[1] *= lv[1];
+                    p[2] *= lv[2];
+                    p[3] *= lv[3];
+                }
             }
 #else
             for (int64_t k = 0; k < blockLength; k++) {
@@ -662,7 +766,7 @@ static void tlMlArena_trimIfHuge(TlMlArena *a) {
     }
 }
 
-static void mlBlockTies_append(MlBlockTies *ties, int64_t skipsBefore, int64_t pos, const double probs[4], uint8_t makeLower) {
+static void mlBlockTies_append(MlBlockTies *ties, int64_t skipsBefore, int64_t pos, uint8_t actionMask, uint8_t makeLower) {
     if (ties->numSites == ties->capSites) {
         int64_t nc = ties->capSites ? ties->capSites * 2 : 8;
         ties->sites = st_realloc(ties->sites, (size_t)nc * sizeof(MlTieSite));
@@ -671,7 +775,7 @@ static void mlBlockTies_append(MlBlockTies *ties, int64_t skipsBefore, int64_t p
     MlTieSite *s = &ties->sites[ties->numSites++];
     s->skipsBefore = skipsBefore;
     s->pos = pos;
-    memcpy(s->probs, probs, 4 * sizeof(double));
+    s->actionMask = actionMask;
     s->makeLower = makeLower;
 }
 
@@ -683,6 +787,7 @@ void mlBlockTies_cleanup(MlBlockTies *ties) {
     ties->numSites = 0;
     ties->capSites = 0;
     ties->trailingSkips = 0;
+    ties->totalDraws = 0;
 }
 
 void resolveBlockMLTiesSequential(char *dst, const MlBlockTies *ties) {
@@ -693,12 +798,16 @@ void resolveBlockMLTiesSequential(char *dst, const MlBlockTies *ties) {
             st_randomSkip(site->skipsBefore);
         }
         int k = 0;
-        double m = site->probs[0];
+        uint8_t mask = site->actionMask;
         for (int j = 1; j < 4; j++) {
-            double n = site->probs[j];
-            if (n > m || (n == m && st_random() > 0.5)) {
+            uint8_t act = mask & 3u;
+            mask >>= 2;
+            if (act == 1u) {
                 k = j;
-                m = n;
+            } else if (act == 2u) {
+                if (st_random() > 0.5) {
+                    k = j;
+                }
             }
         }
         char c = idx2base[k];
@@ -712,6 +821,12 @@ void resolveBlockMLTiesSequential(char *dst, const MlBlockTies *ties) {
     }
 }
 
+void resolveBlockMLTiesWithState(char *dst, const MlBlockTies *ties, uint64_t startState) {
+    st_randomSetState(startState);
+    resolveBlockMLTiesSequential(dst, ties);
+    assert(st_randomGetState() == startState + (uint64_t)ties->totalDraws * UINT64_C(0x9E3779B97F4A7C15));
+}
+
 enum { ML_STRIPE_COLS = 2048 };
 
 void computeBlockMLSliceIntoBufferParallel(stTree *tree, Block *block, int64_t colOffset, int64_t sliceLen,
@@ -721,6 +836,7 @@ void computeBlockMLSliceIntoBufferParallel(stTree *tree, Block *block, int64_t c
         outTies->numSites = 0;
         outTies->capSites = 0;
         outTies->trailingSkips = 0;
+        outTies->totalDraws = 0;
     }
     if (sliceLen <= 0) {
         return;
@@ -811,18 +927,22 @@ void computeBlockMLSliceIntoBufferParallel(stTree *tree, Block *block, int64_t c
                 subDst[i] = c;
             }
         } else {
+            int64_t totalDraws = outTies->totalDraws;
             for (int64_t i = 0; i < curL; i++) {
                 const double *bp = baseProbs + i * 4;
                 int k = 0;
                 double m = bp[0];
                 int tiesAtPos = 0;
+                uint8_t actionMask = 0;
                 for (int j = 1; j < 4; j++) {
                     double n = bp[j];
                     if (n > m) {
                         k = j;
                         m = n;
+                        actionMask |= (uint8_t)(1u << (2 * (j - 1)));
                     } else if (n == m) {
                         tiesAtPos++;
+                        actionMask |= (uint8_t)(2u << (2 * (j - 1)));
                     }
                 }
                 bool allN = (nCounts[i] == numSegs);
@@ -833,14 +953,18 @@ void computeBlockMLSliceIntoBufferParallel(stTree *tree, Block *block, int64_t c
                         c = (char)(c + ('a' - 'A'));
                     }
                     subDst[i] = c;
-                } else if (allN) {
-                    pendingSkips += tiesAtPos;
-                    subDst[i] = makeLower ? 'n' : 'N';
                 } else {
-                    mlBlockTies_append(outTies, pendingSkips, relOff + i, bp, makeLower);
-                    pendingSkips = 0;
+                    totalDraws += tiesAtPos;
+                    if (allN) {
+                        pendingSkips += tiesAtPos;
+                        subDst[i] = makeLower ? 'n' : 'N';
+                    } else {
+                        mlBlockTies_append(outTies, pendingSkips, relOff + i, actionMask, makeLower);
+                        pendingSkips = 0;
+                    }
                 }
             }
+            outTies->totalDraws = totalDraws;
         }
     }
 

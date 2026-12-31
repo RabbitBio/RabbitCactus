@@ -1297,6 +1297,124 @@ static void append_extracted_fasta_interval(std::string &dst,
 
 } // namespace
 
+/* Zero-malloc parallel PAF inverter matching paf_parse -> paf_invert -> paf_print byte-for-byte!
+ * Avoids ~20 glibc malloc/free calls per line (which collapses 4x under 37-thread arena contention). */
+static inline void invert_paf_line_fast(const char *line, size_t len, std::string &out) {
+    /* Split mandatory 12 columns and known optional tags into zero-copy views */
+    const char *p = line;
+    const char *end = line + len;
+    std::string_view cols[12];
+    int nCols = 0;
+    while (nCols < 12 && p <= end) {
+        const char *tab = static_cast<const char *>(std::memchr(p, '\t', static_cast<size_t>(end - p)));
+        const char *te  = tab ? tab : end;
+        cols[nCols++] = std::string_view(p, static_cast<size_t>(te - p));
+        p = tab ? (tab + 1) : end;
+        if (!tab) break;
+    }
+    if (nCols < 12) {
+        /* Fallback to exact paf_parse/paf_invert/paf_print on malformed/short lines */
+        std::string tmp(line, len);
+        Paf *pf = paf_parse(&tmp[0], true);
+        paf_invert(pf);
+        paf_check(pf);
+        char *s = paf_print(pf);
+        out.append(s);
+        out.push_back('\n');
+        std::free(s);
+        paf_destruct(pf);
+        return;
+    }
+
+    char tpVal = '\0';
+    std::string_view asVal, tlVal, cnVal, s1Val, cgVal;
+    bool hasAs = false, hasTl = false, hasCn = false, hasS1 = false, hasCg = false;
+    while (p < end) {
+        const char *tab = static_cast<const char *>(std::memchr(p, '\t', static_cast<size_t>(end - p)));
+        const char *te  = tab ? tab : end;
+        std::string_view tag(p, static_cast<size_t>(te - p));
+        if (tag.size() > 5u) {
+            if (tag.compare(0, 5, "tp:A:") == 0)      { tpVal = tag[5]; }
+            else if (tag.compare(0, 5, "AS:i:") == 0) { asVal = tag.substr(5); hasAs = true; }
+            else if (tag.compare(0, 5, "tl:i:") == 0) { tlVal = tag.substr(5); hasTl = true; }
+            else if (tag.compare(0, 5, "cn:i:") == 0) { cnVal = tag.substr(5); hasCn = true; }
+            else if (tag.compare(0, 5, "s1:i:") == 0) { s1Val = tag.substr(5); hasS1 = true; }
+            else if (tag.compare(0, 5, "cg:Z:") == 0) { cgVal = tag.substr(5); hasCg = true; }
+        }
+        p = tab ? (tab + 1) : end;
+    }
+
+    /* Emit swapped target (5..8) as query, strand (4), swapped query (0..3) as target, core (9..11) */
+    out.append(cols[5].data(), cols[5].size()); out.push_back('\t');
+    out.append(cols[6].data(), cols[6].size()); out.push_back('\t');
+    out.append(cols[7].data(), cols[7].size()); out.push_back('\t');
+    out.append(cols[8].data(), cols[8].size()); out.push_back('\t');
+    const bool sameStrand = (cols[4].size() == 1u && cols[4][0] == '+');
+    out.push_back(sameStrand ? '+' : '-'); out.push_back('\t');
+    out.append(cols[0].data(), cols[0].size()); out.push_back('\t');
+    out.append(cols[1].data(), cols[1].size()); out.push_back('\t');
+    out.append(cols[2].data(), cols[2].size()); out.push_back('\t');
+    out.append(cols[3].data(), cols[3].size()); out.push_back('\t');
+    out.append(cols[9].data(), cols[9].size()); out.push_back('\t');
+    out.append(cols[10].data(), cols[10].size()); out.push_back('\t');
+    out.append(cols[11].data(), cols[11].size());
+
+    /* Exact paf_write_to_buffer optional tag ordering: tp:A:, AS:i:, tl:i:, cn:i:, s1:i:, cg:Z: */
+    if (tpVal != '\0' || hasTl) {
+        char t = tpVal;
+        if (t == '\0') {
+            int64_t tlNum = 0;
+            for (char ch : tlVal) { if (ch >= '0' && ch <= '9') tlNum = tlNum * 10 + (ch - '0'); }
+            t = (tlNum > 1) ? 'S' : 'P';
+        }
+        out.append("\ttp:A:", 6);
+        out.push_back(t);
+    }
+    if (hasAs) { out.append("\tAS:i:", 6); out.append(asVal.data(), asVal.size()); }
+    if (hasTl) { out.append("\ttl:i:", 6); out.append(tlVal.data(), tlVal.size()); }
+    if (hasCn) { out.append("\tcn:i:", 6); out.append(cnVal.data(), cnVal.size()); }
+    if (hasS1) { out.append("\ts1:i:", 6); out.append(s1Val.data(), s1Val.size()); }
+
+    if (hasCg) {
+        out.append("\tcg:Z:", 6);
+        const char *cb = cgVal.data();
+        const size_t clen = cgVal.size();
+        if (sameStrand) {
+            const size_t base = out.size();
+            out.resize(base + clen);
+            char *dst = &out[base];
+            for (size_t i = 0; i < clen; ++i) {
+                char c = cb[i];
+                if (c == 'I') c = 'D';
+                else if (c == 'D') c = 'I';
+                dst[i] = c;
+            }
+        } else {
+            /* Reverse (digits + op) tokens while swapping I <-> D */
+            const size_t base = out.size();
+            out.resize(base + clen);
+            char *dst = &out[base];
+            size_t pos = clen;
+            while (pos > 0) {
+                char op = cb[pos - 1];
+                if (op == 'I') op = 'D';
+                else if (op == 'D') op = 'I';
+                size_t dEnd = pos - 1;
+                size_t dBeg = dEnd;
+                while (dBeg > 0 && cb[dBeg - 1] >= '0' && cb[dBeg - 1] <= '9') --dBeg;
+                const size_t dLen = dEnd - dBeg;
+                if (dLen > 0) {
+                    std::memcpy(dst, cb + dBeg, dLen);
+                    dst += dLen;
+                }
+                *dst++ = op;
+                pos = dBeg;
+            }
+        }
+    }
+    out.push_back('\n');
+}
+
 extern "C" int rc_paffy_invert_mem(const char *in_paf_buf,
                                    size_t in_len,
                                    int threads,
@@ -1305,32 +1423,65 @@ extern "C" int rc_paffy_invert_mem(const char *in_paf_buf,
     if (!out_paf_buf || !out_len) return -1;
     *out_paf_buf = nullptr;
     *out_len     = 0;
-    const int useThreads = (threads > 0) ? threads : omp_get_max_threads();
-
-    std::vector<std::pair<const char *, size_t>> lines;
-    index_paf_lines(in_paf_buf, in_len, lines);
-    if (lines.empty()) {
+    if (!in_paf_buf || in_len == 0) {
         *out_paf_buf = static_cast<char *>(std::calloc(1, 1));
         *out_len     = 0;
         return 0;
     }
 
-    const size_t nLines = lines.size();
-    std::vector<Paf *> recs(nLines, nullptr);
-    #pragma omp parallel num_threads(useThreads)
-    {
-        std::string lineBuf;
-        #pragma omp for schedule(dynamic, 256)
-        for (size_t i = 0; i < nLines; ++i) {
-            lineBuf.assign(lines[i].first, lines[i].second);
-            Paf *p = paf_parse(&lineBuf[0], /*parse_cigar_string=*/true);
-            paf_invert(p);
-            paf_check(p);
-            recs[i] = p;
+    const int useThreads = std::max(1, (threads > 0) ? threads : omp_get_max_threads());
+    const size_t nChunks = (useThreads > 1 && in_len >= (1ULL << 20))
+                               ? std::min<size_t>(static_cast<size_t>(useThreads),
+                                                  std::max<size_t>(1u, in_len / (512ULL << 10)))
+                               : 1u;
+    std::vector<size_t> bounds(nChunks + 1u, 0);
+    bounds[0] = 0;
+    bounds[nChunks] = in_len;
+    for (size_t c = 1; c < nChunks; ++c) {
+        size_t pos = (in_len / nChunks) * c;
+        if (pos < bounds[c - 1]) pos = bounds[c - 1];
+        if (pos < in_len) {
+            const void *nl = std::memchr(in_paf_buf + pos, '\n', in_len - pos);
+            pos = nl ? static_cast<size_t>((static_cast<const char *>(nl) - in_paf_buf) + 1) : in_len;
+        }
+        bounds[c] = pos;
+    }
+
+    std::vector<std::string> chunkOut(nChunks);
+    #pragma omp parallel for num_threads(static_cast<int>(nChunks)) schedule(static, 1) if(nChunks > 1)
+    for (size_t c = 0; c < nChunks; ++c) {
+        const char *p = in_paf_buf + bounds[c];
+        const char *end = in_paf_buf + bounds[c + 1];
+        std::string &dst = chunkOut[c];
+        dst.reserve(static_cast<size_t>(end - p) + 1024u);
+        while (p < end) {
+            const char *nl = static_cast<const char *>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
+            const char *le = nl ? nl : end;
+            size_t l = static_cast<size_t>(le - p);
+            if (l > 0 && p[l - 1] == '\r') --l;
+            if (l > 0) invert_paf_line_fast(p, l, dst);
+            p = nl ? (nl + 1) : end;
         }
     }
 
-    serialize_paf_vector_parallel(recs, useThreads, out_paf_buf, out_len);
+    std::vector<size_t> offs(nChunks, 0);
+    size_t totalBytes = 0;
+    for (size_t c = 0; c < nChunks; ++c) {
+        offs[c] = totalBytes;
+        totalBytes += chunkOut[c].size();
+    }
+    char *buf = static_cast<char *>(std::malloc(totalBytes + 1u));
+    if (!buf) return -5;
+    #pragma omp parallel for num_threads(static_cast<int>(nChunks)) schedule(static, 1) if(nChunks > 1 && totalBytes >= (4ULL << 20))
+    for (size_t c = 0; c < nChunks; ++c) {
+        if (!chunkOut[c].empty()) {
+            std::memcpy(buf + offs[c], chunkOut[c].data(), chunkOut[c].size());
+            std::string().swap(chunkOut[c]);
+        }
+    }
+    buf[totalBytes] = '\0';
+    *out_paf_buf = buf;
+    *out_len     = totalBytes;
     return 0;
 }
 

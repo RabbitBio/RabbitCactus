@@ -184,7 +184,9 @@ uint64_t MpiTransport::write_ordered_at_all(const std::string &path,
         }
     }
 
+    MPI_File_sync(fh);
     MPI_File_close(&fh);
+    MPI_Barrier(MPI_COMM_WORLD);
     return totalBytes;
 }
 

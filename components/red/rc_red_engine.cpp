@@ -618,10 +618,15 @@ static void runParallelSketchMasker(const std::vector<SeqSourceRecord> &records,
                  << ", table 2x2^" << bits << " cells of " << width << " byte(s)" << endl;
         }
 
-        void *table = std::calloc(static_cast<size_t>(M * 2ULL), static_cast<size_t>(width));
+        struct SketchTableGuard {
+            void *p;
+            ~SketchTableGuard() { rc_aligned_free(p); }
+        };
+        void *table = rc_aligned_calloc(static_cast<size_t>(M * 2ULL), static_cast<size_t>(width), RC_MEM_HBM_HOT);
         if (!table) {
             throw InvalidStateException("Could not allocate the sketch table.");
         }
+        SketchTableGuard tableGuard{table};
         uint8_t  *a8  = static_cast<uint8_t *>(table);
         uint8_t  *b8  = a8 + M;
         uint16_t *a16 = static_cast<uint16_t *>(table);
@@ -697,7 +702,8 @@ static void runParallelSketchMasker(const std::vector<SeqSourceRecord> &records,
             }
         }
 
-        std::free(table);
+        tableGuard.p = nullptr;
+        rc_aligned_free(table);
         if (verbose) {
             cout << "Sketch: " << seed.name << " masks " << masked << " bp ("
                  << (100.0 * masked / rawGenomeSize) << "% of the genome), "

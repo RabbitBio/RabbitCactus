@@ -91,6 +91,40 @@ void rcBar_computeSerializedEndTask(StateMachine *sM,
 stSortedSet *rcBar_deserializeEndResult(const uint8_t *resPtr, size_t resAvail,
                                         uint64_t *outTaskId, size_t *outConsumed);
 
+/*
+ * Phase 2 Flat Sorted Array representation of an End's aligned pairs.
+ * Replaces stSortedSet RB-tree + 2*N per-pair malloc(40) with a single contiguous
+ * 48-byte-per-directed-pair array sorted in exact alignedPair_cmpFn order.
+ */
+typedef struct {
+    int64_t  sI1;
+    int64_t  p1;
+    int64_t  sI2;
+    int64_t  p2;
+    int64_t  score;
+    uint32_t pairId;
+    uint8_t  st1;
+    uint8_t  st2;
+    uint8_t  pad[2];
+} RcFlatPair;
+
+typedef struct {
+    RcFlatPair *pairs;    /* sorted ascending by exact alignedPair_cmpFn order */
+    uint8_t    *deleted;  /* lazily allocated [0..numPairs-1]; NULL => none pruned */
+    size_t      len;      /* == 2 * numPairs (directed entries) */
+    size_t      numPairs; /* unordered pair count */
+} RcFlatEndAln;
+
+void rcFlatEndAln_destruct(RcFlatEndAln *aln);
+void rcFlatPair_sort(RcFlatPair *arr, size_t n);
+
+RcFlatEndAln *makeEndAlignmentFlat(StateMachine *sM, End *end, int64_t spanningTrees, int64_t maxSequenceLength,
+                                   bool useProgressiveMerging, float gapGamma,
+                                   PairwiseAlignmentParameters *pairwiseAlignmentBandingParameters);
+
+RcFlatEndAln *rcBar_deserializeEndResultFlat(const uint8_t *resPtr, size_t resAvail,
+                                             uint64_t *outTaskId, size_t *outConsumed);
+
 void rcBar_runDistributedWorkerLoop(CactusParams *params);
 
 #endif /* ENDALIGNER_H_ */

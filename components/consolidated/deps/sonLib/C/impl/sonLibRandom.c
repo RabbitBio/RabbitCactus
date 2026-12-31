@@ -46,6 +46,14 @@ void st_randomSkip(int64_t n) {
     }
 }
 
+uint64_t st_randomGetState(void) {
+    return st_randomState;
+}
+
+void st_randomSetState(uint64_t state) {
+    st_randomState = state;
+}
+
 int64_t st_randomInt64(int64_t min, int64_t max) {
     int64_t i;
     if (min < INT32_MIN && max > INT32_MAX) { //Possible overflow condition, deal with by switching to doubles

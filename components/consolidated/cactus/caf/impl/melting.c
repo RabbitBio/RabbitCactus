@@ -389,10 +389,17 @@ int64_t stCaf_meltChains(Flower *flower, stPinchThreadSet *threadSet, int64_t mi
     stList *blocksToDelete = NULL;
     if (cg != NULL) {
         stList **perCompBlocks = st_calloc((size_t)cg->nComps, sizeof(stList *));
+        const int64_t giantNodeThresh = 16384;
 #if defined(_OPENMP)
-        #pragma omp parallel for schedule(dynamic, 1)
+        #pragma omp parallel for schedule(dynamic, 16)
 #endif
         for (int64_t tc = 0; tc < cg->nComps; tc++) {
+            if (stCactusGraph_getNodeNumber(cg->graphs[tc]) >= giantNodeThresh) continue;
+            perCompBlocks[tc] = stCaf_getBlocksInChainsLessThanGivenLength(cg->graphs[tc], minimumChainLength);
+            stList_setDestructor(perCompBlocks[tc], NULL);
+        }
+        for (int64_t tc = 0; tc < cg->nComps; tc++) {
+            if (stCactusGraph_getNodeNumber(cg->graphs[tc]) < giantNodeThresh) continue;
             perCompBlocks[tc] = stCaf_getBlocksInChainsLessThanGivenLength(cg->graphs[tc], minimumChainLength);
             stList_setDestructor(perCompBlocks[tc], NULL);
         }
@@ -706,33 +713,81 @@ static void markRecoverableAdjacenciesFlat(stCactusEdgeEnd *recoverableChainEnd,
  * Record on each pinch end (in its data slot) the canonical chain end for its chain.
  */
 
+static void setChainEndOnPinchEnds(stCactusEdgeEnd *chainEnd, void *arg) {
+    (void)arg;
+    stCactusEdgeEnd *curEnd = chainEnd;
+    do {
+        stPinchEnd *pinchEnd = stCactusEdgeEnd_getObject(curEnd);
+        stPinchEnd_setData(pinchEnd, chainEnd);
+        if (stCactusEdgeEnd_getLinkOrientation(curEnd)) {
+            curEnd = stCactusEdgeEnd_getLink(curEnd);
+        } else {
+            curEnd = stCactusEdgeEnd_getOtherEdgeEnd(curEnd);
+        }
+    } while (curEnd != chainEnd);
+}
+
 static void setPinchEndToChainEnd(stCactusGraph *cactusGraph, stPinchThreadSet *threadSet, bool clearEndDataFirst) {
     if (clearEndDataFirst && threadSet != NULL) {
         stPinchThreadSet_clearEndData(threadSet); //the slots held the cactus nodes while the graph was built
     }
-    stCactusGraphNodeIt *nodeIt = stCactusGraphNodeIterator_construct(cactusGraph);
-    stCactusNode *cactusNode;
-    while ((cactusNode = stCactusGraphNodeIterator_getNext(nodeIt)) != NULL) {
+    stCactusGraph_parallelForEachPositiveChainEnd(cactusGraph, setChainEndOnPinchEnds, NULL);
+}
+
+typedef struct _chainEndVec {
+    stCactusEdgeEnd **items;
+    int64_t len, cap;
+} ChainEndVec;
+
+static inline void chainEndVec_push(ChainEndVec *v, stCactusEdgeEnd *ee) {
+    if (v->len == v->cap) {
+        v->cap = v->cap == 0 ? 4096 : v->cap * 2;
+        v->items = st_realloc(v->items, (size_t)v->cap * sizeof(stCactusEdgeEnd *));
+    }
+    v->items[v->len++] = ee;
+}
+
+static void collectChainsDFS_R(stCactusNode *cactusNode, stCactusEdgeEnd *parentChain, ChainEndVec *out) {
+    while (1) {
         stCactusNodeEdgeEndIt cactusEdgeEndIt = stCactusNode_getEdgeEndIt(cactusNode);
         stCactusEdgeEnd *cactusEdgeEnd;
         while ((cactusEdgeEnd = stCactusNodeEdgeEndIt_getNext(&cactusEdgeEndIt)) != NULL) {
-            if (stCactusEdgeEnd_isChainEnd(cactusEdgeEnd) && stCactusEdgeEnd_getLinkOrientation(cactusEdgeEnd)) {
-                stCactusEdgeEnd *chainEnd = cactusEdgeEnd;
-                stCactusEdgeEnd *curEnd = cactusEdgeEnd;
-                do {
-                    stPinchEnd *pinchEnd = stCactusEdgeEnd_getObject(curEnd);
-                    stPinchEnd_setData(pinchEnd, chainEnd);
-                    if (stCactusEdgeEnd_getLinkOrientation(curEnd)) {
-                        curEnd = stCactusEdgeEnd_getLink(curEnd);
-                    } else {
-                        curEnd = stCactusEdgeEnd_getOtherEdgeEnd(curEnd);
-                    }
-                } while (curEnd != chainEnd);
+            if ((parentChain == NULL
+                 || (cactusEdgeEnd != parentChain
+                     && cactusEdgeEnd != stCactusEdgeEnd_getLink(parentChain)))
+                && stCactusEdgeEnd_getLinkOrientation(cactusEdgeEnd)
+                && stCactusEdgeEnd_getOtherNode(cactusEdgeEnd) != cactusNode) {
+                assert(stCactusEdgeEnd_isChainEnd(cactusEdgeEnd));
+                collectChainsDFS_R(stCactusEdgeEnd_getOtherNode(cactusEdgeEnd),
+                                   stCactusEdgeEnd_getOtherEdgeEnd(cactusEdgeEnd),
+                                   out);
             }
         }
+        cactusEdgeEndIt = stCactusNode_getEdgeEndIt(cactusNode);
+        while ((cactusEdgeEnd = stCactusNodeEdgeEndIt_getNext(&cactusEdgeEndIt)) != NULL) {
+            if (stCactusEdgeEnd_isChainEnd(cactusEdgeEnd) && stCactusEdgeEnd_getLinkOrientation(cactusEdgeEnd)) {
+                chainEndVec_push(out, cactusEdgeEnd);
+            }
+        }
+        if (parentChain == NULL) {
+            break;
+        }
+        stCactusEdgeEnd *nextEdgeEnd = stCactusEdgeEnd_getOtherEdgeEnd(stCactusEdgeEnd_getLink(parentChain));
+        if (stCactusEdgeEnd_isChainEnd(nextEdgeEnd)) {
+            break;
+        }
+        assert(cactusNode != stCactusEdgeEnd_getNode(nextEdgeEnd));
+        cactusNode = stCactusEdgeEnd_getNode(nextEdgeEnd);
+        parentChain = nextEdgeEnd;
     }
-    stCactusGraphNodeIterator_destruct(nodeIt);
 }
+
+typedef struct _recChainEval {
+    stCactusEdgeEnd *adj[2];
+    uint8_t isRec;
+    uint8_t isTeloAdj;
+    uint8_t nAdj;
+} RecChainEval;
 
 // For a given cactus node, recurse through all nodes below it and
 // find recoverable chains below them. Then find recoverable chains
@@ -808,8 +863,62 @@ static stList *getRecoverableChains(stCactusGraph *cactusGraph, stCactusNode *st
     stSet *recoverableChainSet = stSet_construct();
     stList *telomereAdjacentChains = stList_construct();
     stHash *chainToRecoverableAdjacencies = stHash_construct2(NULL, (void (*)(void *)) stList_destruct);
-    getRecoverableChains_R(threadSet, startCactusNode, NULL, deadEndComponent, flower, recoverabilityFilter,
-                           recoverableChainSet, telomereAdjacentChains, chainToRecoverableAdjacencies);
+#if defined(_OPENMP)
+    if (stCactusGraph_getNodeNumber(cactusGraph) >= 4096 && omp_get_max_threads() > 1 && !omp_in_parallel()) {
+        ChainEndVec chains = { NULL, 0, 0 };
+        collectChainsDFS_R(startCactusNode, NULL, &chains);
+        const int64_t nChains = chains.len;
+        if (nChains > 0) {
+            RecChainEval *evals = st_calloc((size_t)nChains, sizeof(RecChainEval));
+            #pragma omp parallel for schedule(dynamic, 1024)
+            for (int64_t ci = 0; ci < nChains; ci++) {
+                stCactusEdgeEnd *cactusEdgeEnd = chains.items[ci];
+                if (recoverabilityFilter == NULL || recoverabilityFilter(cactusEdgeEnd, flower)) {
+                    stPinchEnd *end1 = stCactusEdgeEnd_getObject(cactusEdgeEnd);
+                    stPinchEnd *end2 = stCactusEdgeEnd_getObject(stCactusEdgeEnd_getLink(cactusEdgeEnd));
+                    ConnectedEndsFlat c1, c2;
+                    getConnectedPinchEndsFlat(threadSet, end1, &c1);
+                    getConnectedPinchEndsFlat(threadSet, end2, &c2);
+                    if (chainIsRecoverableFlat(cactusEdgeEnd, &c1, &c2, deadEndComponent)) {
+                        evals[ci].isRec = 1;
+                        uint8_t na = 0;
+                        if (c1.count == 1) {
+                            evals[ci].adj[na++] = getChainEndFromSingletonFlat(&c1);
+                        }
+                        if (c2.count == 1) {
+                            evals[ci].adj[na++] = getChainEndFromSingletonFlat(&c2);
+                        }
+                        evals[ci].nAdj = na;
+                        if (chainConnectsToTelomereFlat(threadSet, cactusEdgeEnd, &c1, &c2, deadEndComponent)) {
+                            evals[ci].isTeloAdj = 1;
+                        }
+                    }
+                    freeConnectedPinchEndsFlat(&c1);
+                    freeConnectedPinchEndsFlat(&c2);
+                }
+            }
+            for (int64_t ci = 0; ci < nChains; ci++) {
+                if (!evals[ci].isRec) continue;
+                stCactusEdgeEnd *cactusEdgeEnd = chains.items[ci];
+                stSet_insert(recoverableChainSet, cactusEdgeEnd);
+                stList *recoverableAdjacencies = stList_construct();
+                for (uint8_t a = 0; a < evals[ci].nAdj; a++) {
+                    stList_append(recoverableAdjacencies, evals[ci].adj[a]);
+                }
+                stHash_insert(chainToRecoverableAdjacencies, cactusEdgeEnd, recoverableAdjacencies);
+                if (evals[ci].isTeloAdj) {
+                    stList_append(telomereAdjacentChains, cactusEdgeEnd);
+                }
+            }
+            free(evals);
+        }
+        free(chains.items);
+    } else
+#endif
+    {
+        getRecoverableChains_R(threadSet, startCactusNode, NULL, deadEndComponent, flower, recoverabilityFilter,
+                               recoverableChainSet, telomereAdjacentChains, chainToRecoverableAdjacencies);
+    }
 
     // Remove anchors that are connected to telomeres and are not
     // transitively connected to an unrecoverable chain. This ensures
@@ -905,11 +1014,28 @@ int64_t stCaf_meltRecoverableChains(Flower *flower, stPinchThreadSet *threadSet,
         if (cg != NULL) {
             stPinchThreadSet_clearEndData(threadSet);
             stList **perCompBlocks = st_calloc((size_t)cg->nComps, sizeof(stList *));
+            const int64_t giantNodeThresh = 16384;
 #if defined(_OPENMP)
-            #pragma omp parallel for schedule(dynamic, 1)
+            #pragma omp parallel for schedule(dynamic, 16)
 #endif
             for (int64_t tc = 0; tc < cg->nComps; tc++) {
                 if (cg->graphs[tc] == NULL) continue;
+                if (stCactusGraph_getNodeNumber(cg->graphs[tc]) >= giantNodeThresh) continue;
+                stList *rc = getRecoverableChains(cg->graphs[tc], cg->startNodes[tc], &cg->deadEnds[tc],
+                                                  flower, recoverabilityFilter, threadSet, false);
+                stList *del = stList_construct();
+                for (int64_t i = 0; i < stList_length(rc); i++) {
+                    stCactusEdgeEnd *chainEnd = stList_get(rc, i);
+                    if (getChainLength(chainEnd) <= maxRecoverableChainLength) {
+                        addChainBlocksToBlocksToDelete(chainEnd, del);
+                    }
+                }
+                stList_destruct(rc);
+                perCompBlocks[tc] = del;
+            }
+            for (int64_t tc = 0; tc < cg->nComps; tc++) {
+                if (cg->graphs[tc] == NULL) continue;
+                if (stCactusGraph_getNodeNumber(cg->graphs[tc]) < giantNodeThresh) continue;
                 stList *rc = getRecoverableChains(cg->graphs[tc], cg->startNodes[tc], &cg->deadEnds[tc],
                                                   flower, recoverabilityFilter, threadSet, false);
                 stList *del = stList_construct();

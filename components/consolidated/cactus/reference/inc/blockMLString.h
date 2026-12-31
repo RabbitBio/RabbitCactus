@@ -11,7 +11,7 @@
 typedef struct {
     int64_t skipsBefore;
     int64_t pos;
-    double probs[4];
+    uint8_t actionMask; /* 2 bits per j in {1,2,3}: 0=lt, 1=gt, 2=tie */
     uint8_t makeLower;
 } MlTieSite;
 
@@ -20,6 +20,7 @@ typedef struct {
     int64_t numSites;
     int64_t capSites;
     int64_t trailingSkips;
+    int64_t totalDraws;
 } MlBlockTies;
 
 char *getMaximumLikelihoodString(stTree *tree, Block *block);
@@ -30,6 +31,8 @@ void computeBlockMLSliceIntoBufferParallel(stTree *tree, Block *block, int64_t c
         char *dst, MlBlockTies *outTies);
 
 void resolveBlockMLTiesSequential(char *dst, const MlBlockTies *ties);
+
+void resolveBlockMLTiesWithState(char *dst, const MlBlockTies *ties, uint64_t startState);
 
 void mlBlockTies_cleanup(MlBlockTies *ties);
 

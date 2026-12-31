@@ -106,11 +106,39 @@ stCactusGraph *stCactusGraph_construct2(void (*destructNodeObjectFn)(void *), vo
 stCactusGraph *stCactusGraph_constructWithCapacity(void (*destructNodeObjectFn)(void *),
         void (*destructEdgeEndObjectFn)(void *), int64_t nodeCapacity, int64_t edgeEndCapacity);
 
+stCactusNode *stCactusGraph_reserveNodesBulk(stCactusGraph *graph, int64_t maxNodes);
+
+stCactusEdgeEnd *stCactusGraph_reserveEdgeEndsBulk(stCactusGraph *graph, int64_t numEdgeEnds);
+
+stCactusNode *stCactusGraph_initBulkNodeAt(stCactusNode *nodes, int64_t idx, void *nodeObject);
+
+void stCactusGraph_initBulkEdgeEndPairAt(stCactusEdgeEnd *flatEE, int64_t pairIdx,
+        stCactusNode *node1, void *endObject1,
+        stCactusNode *node2, void *endObject2);
+
+void stCactusGraph_finalizeBulkBuildParallel(stCactusGraph *graph,
+        stCactusNode *nodes, int64_t numNodes,
+        stCactusEdgeEnd *flatEE, int64_t numEdgeEnds);
+
 void stCactusGraph_parallelForEachInternalChainEnd(stCactusGraph *graph,
         void (*evalFn)(stCactusEdgeEnd *, void *),
         void *(*createThreadCtx)(void *),
         void (*destroyThreadCtx)(void *),
         void *sharedArg);
+
+void stCactusEdgeEnd_setPredicateMemo(stCactusEdgeEnd *edgeEnd, bool val);
+
+void stCactusGraph_clearPredicateMemo(stCactusGraph *graph);
+
+bool stCactusGraph_parallelPrememoInternalChainPairs(stCactusGraph *graph,
+        bool (*evalPairFn)(stCactusEdgeEnd *, void *),
+        void *(*createThreadCtx)(void *),
+        void (*destroyThreadCtx)(void *),
+        void *sharedArg);
+
+void stCactusGraph_parallelForEachPositiveChainEnd(stCactusGraph *graph,
+        void (*fn)(stCactusEdgeEnd *, void *),
+        void *arg);
 
 stCactusGraph *stCactusGraph_construct(void);
 

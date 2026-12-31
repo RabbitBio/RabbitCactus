@@ -628,6 +628,40 @@ static int64_t findEventCount(EventCount *counts, int64_t numCounts, Event *even
     return -1;
 }
 
+static bool eventTree_hasOutgroupFast(EventTree *eventTree) {
+    Event *root = eventTree_getRootEvent(eventTree);
+    if (root == NULL) return false;
+    Event *stackBuf[256];
+    Event **stack = stackBuf;
+    int64_t cap = 256, top = 0;
+    stack[top++] = root;
+    bool found = false;
+    while (top > 0) {
+        Event *ev = stack[--top];
+        if (event_isOutgroup(ev)) {
+            found = true;
+            break;
+        }
+        int64_t nc = event_getChildNumber(ev);
+        if (top + nc > cap) {
+            int64_t newCap = cap * 2;
+            while (newCap < top + nc) newCap *= 2;
+            if (stack == stackBuf) {
+                stack = st_malloc((size_t)newCap * sizeof(Event *));
+                memcpy(stack, stackBuf, (size_t)top * sizeof(Event *));
+            } else {
+                stack = st_realloc(stack, (size_t)newCap * sizeof(Event *));
+            }
+            cap = newCap;
+        }
+        for (int64_t c = 0; c < nc; c++) {
+            stack[top++] = event_getChild(ev, c);
+        }
+    }
+    if (stack != stackBuf) free(stack);
+    return found;
+}
+
 bool stCaf_chainHasUnequalNumberOfIngroupCopies(stCactusEdgeEnd *chainEnd,
                                                 Flower *flower) {
     stPinchEnd *end = stCactusEdgeEnd_getObject(chainEnd);
@@ -660,28 +694,53 @@ bool stCaf_chainHasUnequalNumberOfIngroupCopies(stCactusEdgeEnd *chainEnd,
     }
 
     EventTree *eventTree = flower_getEventTree(flower);
-    EventTree_Iterator *eventIt = eventTree_getIterator(eventTree);
+    Event *root = eventTree_getRootEvent(eventTree);
     bool equalNumIngroupCopies = true;
-    Event *event;
-    uint64_t prevCount = 0;
-    while ((event = eventTree_getNext(eventIt)) != NULL) {
-        if (event_isOutgroup(event) || event_getChildNumber(event) != 0) {
-            continue;
+    if (root != NULL) {
+        Event *stackBuf[256];
+        Event **stack = stackBuf;
+        int64_t stackCap = 256, top = 0;
+        stack[top++] = root;
+        uint64_t prevCount = 0;
+        while (top > 0) {
+            Event *event = stack[--top];
+            int64_t nc = event_getChildNumber(event);
+            if (nc != 0) {
+                if (top + nc > stackCap) {
+                    int64_t newCap = stackCap * 2;
+                    while (newCap < top + nc) newCap *= 2;
+                    if (stack == stackBuf) {
+                        stack = st_malloc((size_t)newCap * sizeof(Event *));
+                        memcpy(stack, stackBuf, (size_t)top * sizeof(Event *));
+                    } else {
+                        stack = st_realloc(stack, (size_t)newCap * sizeof(Event *));
+                    }
+                    stackCap = newCap;
+                }
+                for (int64_t c = 0; c < nc; c++) {
+                    stack[top++] = event_getChild(event, c);
+                }
+                continue;
+            }
+            if (event_isOutgroup(event)) {
+                continue;
+            }
+            int64_t i = findEventCount(counts, numCounts, event);
+            if (i < 0) {
+                equalNumIngroupCopies = false;
+                break;
+            }
+            if (prevCount == 0) {
+                prevCount = counts[i].count;
+            } else if (prevCount != counts[i].count) {
+                equalNumIngroupCopies = false;
+                break;
+            }
         }
-        int64_t i = findEventCount(counts, numCounts, event);
-        if (i < 0) {
-            equalNumIngroupCopies = false;
-            break;
-        }
-        if (prevCount == 0) {
-            prevCount = counts[i].count;
-        } else if (prevCount != counts[i].count) {
-            equalNumIngroupCopies = false;
-            break;
+        if (stack != stackBuf) {
+            free(stack);
         }
     }
-
-    eventTree_destructIterator(eventIt);
     if (counts != stackCounts) {
         free(counts);
     }
@@ -690,30 +749,22 @@ bool stCaf_chainHasUnequalNumberOfIngroupCopies(stCactusEdgeEnd *chainEnd,
 
 bool stCaf_chainHasUnequalNumberOfIngroupCopiesOrNoOutgroup(stCactusEdgeEnd *chainEnd,
                                                             Flower *flower) {
-    EventTree *eventTree = flower_getEventTree(flower);
-    EventTree_Iterator *eventIt = eventTree_getIterator(eventTree);
-    bool equalNumIngroupCopies = !stCaf_chainHasUnequalNumberOfIngroupCopies(chainEnd, flower);
-    Event *event;
-    uint64_t numOutgroups = 0;
-    while ((event = eventTree_getNext(eventIt)) != NULL) {
-        if (event_isOutgroup(event)) {
-            numOutgroups++;
-        }
+    if (stCaf_chainHasUnequalNumberOfIngroupCopies(chainEnd, flower)) {
+        return true;
     }
-
-    uint64_t numOutgroupCopies = 0;
+    EventTree *eventTree = flower_getEventTree(flower);
+    if (!eventTree_hasOutgroupFast(eventTree)) {
+        return false;
+    }
     stPinchEnd *end = stCactusEdgeEnd_getObject(chainEnd);
     stPinchBlockIt it = stPinchBlock_getSegmentIterator(end->block);
     stPinchSegment *segment;
     while ((segment = stPinchBlockIt_getNext(&it)) != NULL) {
         if (event_isOutgroup(stCaf_getEvent(segment, flower))) {
-            numOutgroupCopies++;
+            return false;
         }
     }
-
-    eventTree_destructIterator(eventIt);
-    return !equalNumIngroupCopies
-        || (numOutgroups > 0 && numOutgroupCopies == 0);
+    return true;
 }
 
 bool stCaf_containsRequiredSpecies(stPinchBlock *pinchBlock,

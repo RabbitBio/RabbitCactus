@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <iostream>
 #include <fstream>
+#include <new>
+#include "rc_core/rc_mem.h"
 
 #include "../utility/Util.h"
 #include "../exception/InvalidInputException.h"
@@ -65,9 +67,16 @@ void KmerHashTable<I, V>::initialize(int keyLength, V initialValueIn) {
 	maxTableSize = hash(temp) + 1;
 	delete[] temp;
 
-	// Initialize values
-	values = new V[maxTableSize];
-	std::fill_n(values, maxTableSize, initialValue);
+	// Initialize values (place large k-mer tables >= 2 MB in paired HBM/THP via RC_MEM_HBM_HOT)
+	const size_t tableBytes = static_cast<size_t>(maxTableSize) * sizeof(V);
+	const RcMemTier tier = (tableBytes >= (2u << 20)) ? RC_MEM_HBM_HOT : RC_MEM_DDR_DEFAULT;
+	values = static_cast<V *>(rc_aligned_calloc(static_cast<size_t>(maxTableSize), sizeof(V), tier));
+	if (!values) {
+		throw std::bad_alloc();
+	}
+	if (initialValue != V()) {
+		std::fill_n(values, maxTableSize, initialValue);
+	}
 
 	// Test
 	/*
@@ -85,7 +94,7 @@ template<class I, class V>
 KmerHashTable<I, V>::~KmerHashTable() {
 	delete[] bases;
 	delete[] mMinusOne;
-	delete[] values;
+	rc_aligned_free(values);
 }
 
 /**

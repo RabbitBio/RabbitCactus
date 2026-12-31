@@ -7,6 +7,7 @@
 #include <assert.h>
 #include <ctype.h>
 #include <string.h>
+#include <time.h>
 #if defined(_OPENMP)
 #include <omp.h>
 #endif
@@ -15,21 +16,14 @@
 #include "recursiveThreadBuilder.h"
 #include "blockMLString.h"
 
+static inline double rcBu_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
 Cap *getCapForReferenceEvent(End *end, Name referenceEventName) {
-    /*
-     * Get the cap for a given event.
-     */
-    End_InstanceIterator *it = end_getInstanceIterator(end);
-    Cap *cap;
-    while ((cap = end_getNext(it)) != NULL) {
-        if (event_getName(cap_getEvent(cap)) == referenceEventName) {
-            end_destructInstanceIterator(it);
-            return cap;
-        }
-    }
-    end_destructInstanceIterator(it);
-    //assert(0);
-    return NULL;
+    return end_getCapForEvent(end, referenceEventName);
 }
 
 static int64_t traceThreadLength(Cap *cap, Cap **terminatingCap) {
@@ -194,7 +188,7 @@ static void recoverBrokenAdjacencies(Flower *flower, stList *recoveredCaps, Name
 
         if (nNested >= 64) {
             RecoveredBrokenVec *vecs = st_calloc((size_t) nNested, sizeof(RecoveredBrokenVec));
-            #pragma omp parallel for schedule(dynamic, 64)
+            #pragma omp parallel for schedule(dynamic, 8)
             for (int64_t gi = 0; gi < nNested; gi++) {
                 Flower *nestedFlower = nestedFlowers[gi];
                 Flower_EndIterator *endIt = flower_getEndIterator(nestedFlower);
@@ -392,14 +386,114 @@ static stList *getCaps(Flower *flower, Name referenceEventName) {
     return caps;
 }
 
-static stList *bottomUp1(Flower *flower, Name referenceEventName, stMatrix *(*generateSubstitutionMatrix)(double)) {
-    stList *caps = getCaps(flower, referenceEventName);
-    flower_setFastCapsAndEnds(flower, true);
-    for (int64_t i = stList_length(caps) - 1; i >= 0; i--) { //Start from end, as we add to this list.
-        setAdjacencyLengthsAndRecoverNewCapsAndBrokenAdjacencies(stList_get(caps, i), caps);
+typedef struct {
+    Cap *cap;
+    Cap *adjacentCap;
+    Cap *breakerCap1;
+    int64_t adjLen1;
+    Cap *breakerCap2;
+    int64_t adjLen2;
+} BrokenThreadStep;
+
+typedef struct {
+    BrokenThreadStep *items;
+    int64_t count;
+    int64_t cap;
+} BrokenThreadVec;
+
+static void scanAdjacencyLengthsReadOnly(Cap *cap, BrokenThreadVec *brokenOut) {
+    cap = cap_getStrand(cap) ? cap : cap_getReverse(cap);
+    while (1) {
+        Cap *adjacentCap = cap_getAdjacency(cap);
+        assert(adjacentCap != NULL);
+        assert(cap_getStrand(cap));
+        assert(cap_getStrand(adjacentCap));
+        assert(cap_getSide(cap) != cap_getSide(adjacentCap));
+        Group *group = end_getGroup(cap_getEnd(cap));
+        assert(group != NULL);
+        if (!group_isLeaf(group)) {
+            Flower *nestedFlower = group_getNestedFlower(group);
+            Cap *nestedCap = flower_getCap(nestedFlower, cap_getName(cap));
+            assert(nestedCap != NULL);
+            Cap *nestedAdjacentCap = flower_getCap(nestedFlower, cap_getName(adjacentCap));
+            assert(nestedAdjacentCap != NULL);
+            Cap *breakerCap = NULL;
+            int64_t adjacencyLength = traceThreadLength(nestedCap, &breakerCap);
+            assert(cap_getOrientation(nestedAdjacentCap));
+            if (cap_getPositiveOrientation(breakerCap) != nestedAdjacentCap) {
+                Cap *breakerCap2 = NULL;
+                int64_t adjLen2 = traceThreadLength(nestedAdjacentCap, &breakerCap2);
+                assert(cap_getPositiveOrientation(breakerCap2) != cap);
+                if (brokenOut->count == brokenOut->cap) {
+                    brokenOut->cap = brokenOut->cap == 0 ? 4 : brokenOut->cap * 2;
+                    brokenOut->items = st_realloc(brokenOut->items, (size_t)brokenOut->cap * sizeof(BrokenThreadStep));
+                }
+                BrokenThreadStep *s = &brokenOut->items[brokenOut->count++];
+                s->cap = cap;
+                s->adjacentCap = adjacentCap;
+                s->breakerCap1 = breakerCap;
+                s->adjLen1 = adjacencyLength;
+                s->breakerCap2 = breakerCap2;
+                s->adjLen2 = adjLen2;
+            } else {
+                setAdjacencyLength(cap, adjacentCap, adjacencyLength);
+            }
+        } else {
+            setAdjacencyLength(cap, adjacentCap, 0);
+        }
+        if ((cap = cap_getOtherSegmentCap(adjacentCap)) == NULL) {
+            break;
+        }
     }
+}
+
+static stList *bottomUp1(Flower *flower, Name referenceEventName, stMatrix *(*generateSubstitutionMatrix)(double)) {
+    const bool buTiming = (flower_getParentGroup(flower) == NULL && getenv("RC_REF_TIMING") != NULL);
+    double t0 = buTiming ? rcBu_now() : 0.0, t1 = 0, t2 = 0, t3 = 0, t4 = 0;
+    stList *caps = getCaps(flower, referenceEventName);
+    if (buTiming) t1 = rcBu_now();
+    flower_setFastCapsAndEnds(flower, true);
+    if (buTiming) t2 = rcBu_now();
+    const int64_t n0 = stList_length(caps);
+#if defined(_OPENMP)
+    if (!omp_in_parallel() && omp_get_max_threads() > 1 && n0 >= 2) {
+        BrokenThreadVec *bvecs = st_calloc((size_t)n0, sizeof(BrokenThreadVec));
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (int64_t i = 0; i < n0; i++) {
+            scanAdjacencyLengthsReadOnly(stList_get(caps, i), &bvecs[i]);
+        }
+        for (int64_t i = n0 - 1; i >= 0; i--) {
+            BrokenThreadVec *bv = &bvecs[i];
+            for (int64_t k = 0; k < bv->count; k++) {
+                const BrokenThreadStep *s = &bv->items[k];
+                Cap *bc1 = copyCapToParent(s->breakerCap1, caps);
+                assert(cap_getSide(bc1));
+                cap_makeAdjacent(s->cap, bc1);
+                setAdjacencyLength(s->cap, bc1, s->adjLen1);
+                Cap *bc2 = copyCapToParent(s->breakerCap2, caps);
+                assert(!cap_getSide(bc2));
+                cap_makeAdjacent(bc2, s->adjacentCap);
+                setAdjacencyLength(s->adjacentCap, bc2, s->adjLen2);
+            }
+            free(bv->items);
+        }
+        free(bvecs);
+    } else
+#endif
+    {
+        for (int64_t i = n0 - 1; i >= 0; i--) { //Start from end, as we add to this list.
+            setAdjacencyLengthsAndRecoverNewCapsAndBrokenAdjacencies(stList_get(caps, i), caps);
+        }
+    }
+    if (buTiming) t3 = rcBu_now();
     recoverBrokenAdjacencies(flower, caps, referenceEventName);
+    if (buTiming) t4 = rcBu_now();
     flower_setFastCapsAndEnds(flower, false);
+    if (buTiming) {
+        double t5 = rcBu_now();
+        fprintf(stderr, "[M::rc_bu1_root] caps=%" PRIi64 " getCaps=%.3f fastOn=%.3f adjWalk=%.3f recover=%.3f fastOff=%.3f\n",
+                stList_length(caps), t1 - t0, t2 - t1, t3 - t2, t4 - t3, t5 - t4);
+    }
 
     return caps;
 }
@@ -508,6 +602,8 @@ typedef struct {
 } RootCapTaskVec;
 
 static void bottomUpRootParallel(Flower *flower, RecordHolder *rh, stList *caps, stTree *phylogeneticTree) {
+    const bool buTiming = (getenv("RC_REF_TIMING") != NULL);
+    double bt0 = buTiming ? rcBu_now() : 0.0, btWalk = 0, btMl = 0, btTies = 0, btPack = 0, btReg = 0, btCoord = 0;
     int64_t numCaps = stList_length(caps);
     char **finalStrings = st_calloc((size_t)(numCaps > 0 ? numCaps : 1), sizeof(char *));
     int64_t *finalLens = st_calloc((size_t)(numCaps > 0 ? numCaps : 1), sizeof(int64_t));
@@ -617,6 +713,7 @@ static void bottomUpRootParallel(Flower *flower, RecordHolder *rh, stList *caps,
     }
 
     /* Flatten RootSegTask vectors in exact t=0..numCaps-1 order for deterministic st_random() ML tie replay! */
+    if (buTiming) btWalk = rcBu_now();
     size_t numTasks = 0;
     for (int64_t t = 0; t < numCaps; t++) {
         numTasks += capVecs[t].numTasks;
@@ -644,16 +741,40 @@ static void bottomUpRootParallel(Flower *flower, RecordHolder *rh, stList *caps,
                     tasks[m].colOffset, tasks[m].sliceLen,
                     tasks[m].dst, &tiesArr[m]);
         }
-        /* Exact deterministic sequential st_random() tie replay! */
-        for (size_t m = 0; m < numTasks; m++) {
-            if (tiesArr[m].numSites > 0 || tiesArr[m].trailingSkips > 0) {
-                resolveBlockMLTiesSequential(tasks[m].dst, &tiesArr[m]);
+        /* Exact deterministic parallel SplitMix64 prefix-sum ML tie replay! */
+        if (buTiming) btMl = rcBu_now();
+#if defined(_OPENMP)
+        if (!omp_in_parallel() && omp_get_max_threads() > 1 && numTasks >= 64) {
+            const uint64_t baseState = st_randomGetState();
+            uint64_t *taskStates = st_malloc(numTasks * sizeof(uint64_t));
+            int64_t cumDraws = 0;
+            for (size_t m = 0; m < numTasks; m++) {
+                taskStates[m] = baseState + (uint64_t)cumDraws * UINT64_C(0x9E3779B97F4A7C15);
+                cumDraws += tiesArr[m].totalDraws;
             }
-            mlBlockTies_cleanup(&tiesArr[m]);
+            #pragma omp parallel for schedule(dynamic, 256)
+            for (int64_t m = 0; m < (int64_t)numTasks; m++) {
+                if (tiesArr[m].numSites > 0) {
+                    resolveBlockMLTiesWithState(tasks[m].dst, &tiesArr[m], taskStates[m]);
+                }
+                mlBlockTies_cleanup(&tiesArr[m]);
+            }
+            free(taskStates);
+            st_randomSetState(baseState + (uint64_t)cumDraws * UINT64_C(0x9E3779B97F4A7C15));
+        } else
+#endif
+        {
+            for (size_t m = 0; m < numTasks; m++) {
+                if (tiesArr[m].numSites > 0 || tiesArr[m].trailingSkips > 0) {
+                    resolveBlockMLTiesSequential(tasks[m].dst, &tiesArr[m]);
+                }
+                mlBlockTies_cleanup(&tiesArr[m]);
+            }
         }
         free(tiesArr);
     }
     free(tasks);
+    if (buTiming) btTies = rcBu_now();
 
     /* Pack all final reference sequences into 2-bit PackedStrings in parallel! */
     void **packedArr = st_calloc((size_t)(numCaps > 0 ? numCaps : 1), sizeof(void *));
@@ -669,6 +790,7 @@ static void bottomUpRootParallel(Flower *flower, RecordHolder *rh, stList *caps,
     }
 
     /* Register Sequences in exact deterministic order, then assign disjoint cap-chain coordinates in parallel! */
+    if (buTiming) btPack = rcBu_now();
     CactusDisk *cactusDisk = flower_getCactusDisk(flower);
     Sequence **sequences = st_calloc((size_t)(numCaps > 0 ? numCaps : 1), sizeof(Sequence *));
     int64_t nonTrivialSeqIndex = 0, trivialSeqIndex = numCaps;
@@ -688,6 +810,7 @@ static void bottomUpRootParallel(Flower *flower, RecordHolder *rh, stList *caps,
         sequences[t] = sequence;
     }
 #if defined(_OPENMP)
+    if (buTiming) btReg = rcBu_now();
 #pragma omp parallel for schedule(dynamic, 1)
 #endif
     for (int64_t t = 0; t < numCaps; t++) {
@@ -698,6 +821,11 @@ static void bottomUpRootParallel(Flower *flower, RecordHolder *rh, stList *caps,
         assert(endCoordinate == sequence_getLength(sequence) + sequence_getStart(sequence));
     }
     free(sequences);
+    if (buTiming) {
+        btCoord = rcBu_now();
+        fprintf(stderr, "[M::rc_bu2_root] numCaps=%" PRIi64 " numTasks=%zu walk=%.3f ml=%.3f ties=%.3f pack=%.3f reg=%.3f coord=%.3f\n",
+                numCaps, numTasks, btWalk - bt0, btMl - btWalk, btTies - btMl, btPack - btTies, btReg - btPack, btCoord - btReg);
+    }
 
     free(packedArr);
     free(finalStrings);

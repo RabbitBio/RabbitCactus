@@ -52,8 +52,11 @@ struct _stCactusGraph {
     int64_t nodeChunkUsed;
     stList *edgeEndRawChunks; //raw allocations owned by the graph
     stList *edgeEndChunks; //64-byte-aligned views into edgeEndRawChunks (even capacity >= 2)
+    int64_t *edgeEndChunkCounts; //final used count of each completed chunk
+    int64_t edgeEndChunkCountsCap;
     int64_t edgeEndChunkCapacity;
     int64_t edgeEndChunkUsed;
+    bool hasPredicateMemo;
     void (*destructNodeObjectFn)(void *);
     void (*destructEdgeEndObjectFn)(void *);
 };
@@ -208,10 +211,18 @@ static void connectUpEdgeEnd(stCactusEdgeEnd *edgeEnd, stCactusNode *node, void 
 
 static stCactusEdgeEnd *stCactusGraph_allocateEdgeEndPair(stCactusGraph *graph) {
     if (graph->edgeEndChunkUsed + 2 > graph->edgeEndChunkCapacity || stList_length(graph->edgeEndChunks) == 0) {
+        int64_t nPrev = stList_length(graph->edgeEndChunks);
         int64_t cap;
-        if (stList_length(graph->edgeEndChunks) == 0) {
+        if (nPrev == 0) {
             cap = graph->edgeEndChunkCapacity >= 4 ? graph->edgeEndChunkCapacity : 4;
         } else {
+            if (nPrev > graph->edgeEndChunkCountsCap) {
+                int64_t newCap = graph->edgeEndChunkCountsCap ? graph->edgeEndChunkCountsCap * 2 : 16;
+                while (newCap < nPrev) newCap *= 2;
+                graph->edgeEndChunkCounts = st_realloc(graph->edgeEndChunkCounts, (size_t)newCap * sizeof(int64_t));
+                graph->edgeEndChunkCountsCap = newCap;
+            }
+            graph->edgeEndChunkCounts[nPrev - 1] = graph->edgeEndChunkUsed;
             cap = graph->edgeEndChunkCapacity * 2;
             if (cap < 16) cap = 16;
             if (cap > ST_CACTUS_CHUNK_SIZE) cap = ST_CACTUS_CHUNK_SIZE;
@@ -262,7 +273,7 @@ stCactusEdgeEnd *stCactusEdgeEnd_getOtherEdgeEnd(stCactusEdgeEnd *edgeEnd) {
 }
 
 stCactusEdgeEnd *stCactusEdgeEnd_getLink(stCactusEdgeEnd *edgeEnd) {
-    return (stCactusEdgeEnd *)(edgeEnd->linkAndFlags & ~(uintptr_t)3);
+    return (stCactusEdgeEnd *)(edgeEnd->linkAndFlags & ~(uintptr_t)31);
 }
 
 bool stCactusEdgeEnd_getLinkOrientation(stCactusEdgeEnd *edgeEnd) {
@@ -324,6 +335,167 @@ stCactusGraph *stCactusGraph_constructWithCapacity(void(*destructNodeObjectFn)(v
     return cactusGraph;
 }
 
+stCactusNode *stCactusGraph_reserveNodesBulk(stCactusGraph *graph, int64_t maxNodes) {
+    assert(stList_length(graph->nodeChunks) == 0);
+    int64_t cap = maxNodes >= 4 ? maxNodes : 4;
+    stCactusNode *nodes = st_malloc((size_t)cap * sizeof(stCactusNode));
+    stList_append(graph->nodeChunks, nodes);
+    graph->nodeChunkCapacity = cap;
+    graph->nodeChunkUsed = 0;
+    return nodes;
+}
+
+stCactusEdgeEnd *stCactusGraph_reserveEdgeEndsBulk(stCactusGraph *graph, int64_t numEdgeEnds) {
+    assert(stList_length(graph->edgeEndChunks) == 0);
+    assert((numEdgeEnds & 1) == 0);
+    int64_t cap = numEdgeEnds >= 4 ? numEdgeEnds : 4;
+    if (cap & 1) cap++;
+    void *raw = st_malloc((size_t)cap * sizeof(stCactusEdgeEnd) + 64);
+    stCactusEdgeEnd *aligned = (stCactusEdgeEnd *)(((uintptr_t)raw + (uintptr_t)63) & ~(uintptr_t)63);
+    stList_append(graph->edgeEndRawChunks, raw);
+    stList_append(graph->edgeEndChunks, aligned);
+    graph->edgeEndChunkCapacity = cap;
+    graph->edgeEndChunkUsed = numEdgeEnds;
+    return aligned;
+}
+
+stCactusNode *stCactusGraph_initBulkNodeAt(stCactusNode *nodes, int64_t idx, void *nodeObject) {
+    stCactusNode *cn = &nodes[idx];
+    cn->nodeObject = nodeObject;
+    return cn;
+}
+
+void stCactusGraph_initBulkEdgeEndPairAt(stCactusEdgeEnd *flatEE, int64_t pairIdx,
+        stCactusNode *node1, void *endObject1,
+        stCactusNode *node2, void *endObject2) {
+    stCactusEdgeEnd *ee1 = &flatEE[2 * pairIdx];
+    stCactusEdgeEnd *ee2 = &flatEE[2 * pairIdx + 1];
+    ee1->node = node1;
+    ee1->nEdgeEnd = NULL;
+    ee1->endObject = endObject1;
+    ee1->linkAndFlags = 0;
+    ee2->node = node2;
+    ee2->nEdgeEnd = NULL;
+    ee2->endObject = endObject2;
+    ee2->linkAndFlags = 0;
+}
+
+void stCactusGraph_finalizeBulkBuildParallel(stCactusGraph *graph,
+        stCactusNode *nodes, int64_t numNodes,
+        stCactusEdgeEnd *flatEE, int64_t numEdgeEnds) {
+    assert(numNodes >= 1 && numNodes <= graph->nodeChunkCapacity);
+    assert(numEdgeEnds >= 0 && numEdgeEnds <= graph->edgeEndChunkCapacity);
+    graph->nodeChunkUsed = numNodes;
+    graph->nodeNumber = numNodes;
+    graph->firstNode = &nodes[0];
+    graph->lastNode = &nodes[numNodes - 1];
+
+#if defined(_OPENMP)
+    const int maxThreads = omp_in_parallel() ? 1 : omp_get_max_threads();
+    if (maxThreads > 1 && numEdgeEnds >= 16384 && numEdgeEnds < INT32_MAX) {
+        #pragma omp parallel for schedule(static)
+        for (int64_t ni = 0; ni < numNodes; ni++) {
+            nodes[ni].head = NULL;
+            nodes[ni].tail = NULL;
+            nodes[ni].prevNode = (ni > 0) ? &nodes[ni - 1] : NULL;
+            nodes[ni].nextNode = (ni + 1 < numNodes) ? &nodes[ni + 1] : NULL;
+            nodes[ni].onChainEdgeEnd = NULL;
+            nodes[ni].index = ni;
+            nodes[ni].mark = 0;
+        }
+
+        int T = maxThreads > 64 ? 64 : maxThreads;
+        int shift = 0;
+        while (((int64_t)T << shift) < numNodes) {
+            shift++;
+        }
+
+        int64_t counts[64][64];
+        int64_t offsets[64][64];
+        int64_t ownerStart[65];
+        memset(counts, 0, sizeof(counts));
+
+        #pragma omp parallel for schedule(static, 1) num_threads(T)
+        for (int s = 0; s < T; s++) {
+            const int64_t eLo = (int64_t)((__int128)s * (__int128)numEdgeEnds / (__int128)T);
+            const int64_t eHi = (int64_t)((__int128)(s + 1) * (__int128)numEdgeEnds / (__int128)T);
+            int64_t *cRow = counts[s];
+            for (int64_t ei = eLo; ei < eHi; ei++) {
+                cRow[(int)(flatEE[ei].node->index >> shift)]++;
+            }
+        }
+
+        int64_t acc = 0;
+        for (int t = 0; t < T; t++) {
+            ownerStart[t] = acc;
+            for (int s = 0; s < T; s++) {
+                offsets[s][t] = acc;
+                acc += counts[s][t];
+            }
+        }
+        ownerStart[T] = acc;
+        assert(acc == numEdgeEnds);
+
+        int32_t *bucketEE = st_malloc((size_t)numEdgeEnds * sizeof(int32_t));
+        #pragma omp parallel for schedule(static, 1) num_threads(T)
+        for (int s = 0; s < T; s++) {
+            const int64_t eLo = (int64_t)((__int128)s * (__int128)numEdgeEnds / (__int128)T);
+            const int64_t eHi = (int64_t)((__int128)(s + 1) * (__int128)numEdgeEnds / (__int128)T);
+            int64_t outRow[64];
+            memcpy(outRow, offsets[s], (size_t)T * sizeof(int64_t));
+            for (int64_t ei = eLo; ei < eHi; ei++) {
+                int t = (int)(flatEE[ei].node->index >> shift);
+                bucketEE[outRow[t]++] = (int32_t)ei;
+            }
+        }
+
+        #pragma omp parallel for schedule(static, 1) num_threads(T)
+        for (int t = 0; t < T; t++) {
+            const int64_t kLo = ownerStart[t];
+            const int64_t kHi = ownerStart[t + 1];
+            for (int64_t k = kLo; k < kHi; k++) {
+                stCactusEdgeEnd *ee = &flatEE[bucketEE[k]];
+                stCactusNode *cn = ee->node;
+                if (cn->head == NULL) {
+                    cn->head = ee;
+                } else {
+                    cn->tail->nEdgeEnd = ee;
+                }
+                cn->tail = ee;
+            }
+            const int64_t nLo = (int64_t)t << shift;
+            int64_t nHi = (int64_t)(t + 1) << shift;
+            if (nHi > numNodes) nHi = numNodes;
+            for (int64_t ni = nLo; ni < nHi; ni++) {
+                nodes[ni].index = 0;
+            }
+        }
+        free(bucketEE);
+        return;
+    }
+#endif
+
+    for (int64_t ni = 0; ni < numNodes; ni++) {
+        nodes[ni].head = NULL;
+        nodes[ni].tail = NULL;
+        nodes[ni].prevNode = (ni > 0) ? &nodes[ni - 1] : NULL;
+        nodes[ni].nextNode = (ni + 1 < numNodes) ? &nodes[ni + 1] : NULL;
+        nodes[ni].onChainEdgeEnd = NULL;
+        nodes[ni].index = 0;
+        nodes[ni].mark = 0;
+    }
+    for (int64_t ei = 0; ei < numEdgeEnds; ei++) {
+        stCactusEdgeEnd *ee = &flatEE[ei];
+        stCactusNode *cn = ee->node;
+        if (cn->head == NULL) {
+            cn->head = ee;
+        } else {
+            cn->tail->nEdgeEnd = ee;
+        }
+        cn->tail = ee;
+    }
+}
+
 stCactusGraph *stCactusGraph_construct2(void(*destructNodeObjectFn)(void *), void(*destructEdgeEndObjectFn)(void *)) {
     return stCactusGraph_constructWithCapacity(destructNodeObjectFn, destructEdgeEndObjectFn,
                                                ST_CACTUS_CHUNK_SIZE, ST_CACTUS_CHUNK_SIZE);
@@ -331,6 +503,153 @@ stCactusGraph *stCactusGraph_construct2(void(*destructNodeObjectFn)(void *), voi
 
 stCactusGraph *stCactusGraph_construct() {
     return stCactusGraph_construct2(NULL, NULL);
+}
+
+static inline int64_t stCactusGraph_getEdgeEndChunkUsed(const stCactusGraph *graph, int64_t c, int64_t nChunks) {
+    return (c + 1 < nChunks) ? graph->edgeEndChunkCounts[c] : graph->edgeEndChunkUsed;
+}
+
+static int64_t stCactusGraph_getTotalEdgeEnds(const stCactusGraph *graph) {
+    const int64_t nChunks = stList_length(graph->edgeEndChunks);
+    int64_t total = 0;
+    for (int64_t c = 0; c < nChunks; c++) {
+        total += stCactusGraph_getEdgeEndChunkUsed(graph, c, nChunks);
+    }
+    return total;
+}
+
+void stCactusEdgeEnd_setPredicateMemo(stCactusEdgeEnd *edgeEnd, bool val) {
+    edgeEnd->linkAndFlags = (edgeEnd->linkAndFlags & ~(uintptr_t)12) | (uintptr_t)4 | (val ? (uintptr_t)8 : (uintptr_t)0);
+}
+
+void stCactusGraph_clearPredicateMemo(stCactusGraph *graph) {
+    if (!graph->hasPredicateMemo) {
+        return;
+    }
+    const int64_t nChunks = stList_length(graph->edgeEndChunks);
+    const int64_t totalEE = stCactusGraph_getTotalEdgeEnds(graph);
+#if defined(_OPENMP)
+    const bool doPar = (totalEE >= 16384 && omp_get_max_threads() > 1 && !omp_in_parallel());
+#endif
+    for (int64_t c = 0; c < nChunks; c++) {
+        stCactusEdgeEnd *flatEE = (stCactusEdgeEnd *)stList_get(graph->edgeEndChunks, c);
+        const int64_t cnt = stCactusGraph_getEdgeEndChunkUsed(graph, c, nChunks);
+#if defined(_OPENMP)
+        #pragma omp parallel for schedule(static) if(doPar && cnt >= 4096)
+#endif
+        for (int64_t ei = 0; ei < cnt; ei++) {
+            flatEE[ei].linkAndFlags &= ~(uintptr_t)12;
+        }
+    }
+    graph->hasPredicateMemo = 0;
+}
+
+bool stCactusGraph_parallelPrememoInternalChainPairs(stCactusGraph *graph,
+        bool (*evalPairFn)(stCactusEdgeEnd *, void *),
+        void *(*createThreadCtx)(void *),
+        void (*destroyThreadCtx)(void *),
+        void *sharedArg) {
+#if defined(_OPENMP)
+    const int64_t nChunks = stList_length(graph->edgeEndChunks);
+    if (nChunks == 0) return false;
+    const int64_t totalEE = stCactusGraph_getTotalEdgeEnds(graph);
+    if (totalEE < 4096 || omp_get_max_threads() <= 1 || omp_in_parallel()) {
+        return true;
+    }
+    int anyTrue = 0;
+    if (nChunks == 1) {
+        stCactusEdgeEnd *flatEE = (stCactusEdgeEnd *)stList_get(graph->edgeEndChunks, 0);
+        #pragma omp parallel reduction(|:anyTrue)
+        {
+            void *tctx = createThreadCtx(sharedArg);
+            int localAny = 0;
+            #pragma omp for schedule(dynamic, 4096)
+            for (int64_t ei = 0; ei < totalEE; ei++) {
+                stCactusEdgeEnd *ee = &flatEE[ei];
+                uintptr_t f = ee->linkAndFlags;
+                if ((f & ~(uintptr_t)31) != 0 && (f & (uintptr_t)3) == (uintptr_t)1) {
+                    if (evalPairFn(ee, tctx)) {
+                        localAny = 1;
+                    }
+                }
+            }
+            anyTrue |= localAny;
+            destroyThreadCtx(tctx);
+        }
+    } else {
+        #pragma omp parallel reduction(|:anyTrue)
+        {
+            void *tctx = createThreadCtx(sharedArg);
+            int localAny = 0;
+            #pragma omp for schedule(dynamic, 1)
+            for (int64_t c = 0; c < nChunks; c++) {
+                stCactusEdgeEnd *flatEE = (stCactusEdgeEnd *)stList_get(graph->edgeEndChunks, c);
+                const int64_t cnt = stCactusGraph_getEdgeEndChunkUsed(graph, c, nChunks);
+                for (int64_t ei = 0; ei < cnt; ei++) {
+                    stCactusEdgeEnd *ee = &flatEE[ei];
+                    uintptr_t f = ee->linkAndFlags;
+                    if ((f & ~(uintptr_t)31) != 0 && (f & (uintptr_t)3) == (uintptr_t)1) {
+                        if (evalPairFn(ee, tctx)) {
+                            localAny = 1;
+                        }
+                    }
+                }
+            }
+            anyTrue |= localAny;
+            destroyThreadCtx(tctx);
+        }
+    }
+    graph->hasPredicateMemo = 1;
+    return anyTrue != 0;
+#else
+    (void)graph; (void)evalPairFn; (void)createThreadCtx; (void)destroyThreadCtx; (void)sharedArg;
+    return true;
+#endif
+}
+
+void stCactusGraph_parallelForEachPositiveChainEnd(stCactusGraph *graph,
+        void (*fn)(stCactusEdgeEnd *, void *),
+        void *arg) {
+    const int64_t nChunks = stList_length(graph->edgeEndChunks);
+    if (nChunks == 0) return;
+    const int64_t totalEE = stCactusGraph_getTotalEdgeEnds(graph);
+#if defined(_OPENMP)
+    if (totalEE >= 4096 && omp_get_max_threads() > 1 && !omp_in_parallel()) {
+        if (nChunks == 1) {
+            stCactusEdgeEnd *flatEE = (stCactusEdgeEnd *)stList_get(graph->edgeEndChunks, 0);
+            #pragma omp parallel for schedule(dynamic, 4096)
+            for (int64_t ei = 0; ei < totalEE; ei++) {
+                stCactusEdgeEnd *ee = &flatEE[ei];
+                if ((ee->linkAndFlags & (uintptr_t)3) == (uintptr_t)3) {
+                    fn(ee, arg);
+                }
+            }
+        } else {
+            #pragma omp parallel for schedule(dynamic, 1)
+            for (int64_t c = 0; c < nChunks; c++) {
+                stCactusEdgeEnd *flatEE = (stCactusEdgeEnd *)stList_get(graph->edgeEndChunks, c);
+                const int64_t cnt = stCactusGraph_getEdgeEndChunkUsed(graph, c, nChunks);
+                for (int64_t ei = 0; ei < cnt; ei++) {
+                    stCactusEdgeEnd *ee = &flatEE[ei];
+                    if ((ee->linkAndFlags & (uintptr_t)3) == (uintptr_t)3) {
+                        fn(ee, arg);
+                    }
+                }
+            }
+        }
+        return;
+    }
+#endif
+    for (int64_t c = 0; c < nChunks; c++) {
+        stCactusEdgeEnd *flatEE = (stCactusEdgeEnd *)stList_get(graph->edgeEndChunks, c);
+        const int64_t cnt = stCactusGraph_getEdgeEndChunkUsed(graph, c, nChunks);
+        for (int64_t ei = 0; ei < cnt; ei++) {
+            stCactusEdgeEnd *ee = &flatEE[ei];
+            if ((ee->linkAndFlags & (uintptr_t)3) == (uintptr_t)3) {
+                fn(ee, arg);
+            }
+        }
+    }
 }
 
 void stCactusGraph_parallelForEachInternalChainEnd(stCactusGraph *graph,
@@ -341,10 +660,7 @@ void stCactusGraph_parallelForEachInternalChainEnd(stCactusGraph *graph,
 #if defined(_OPENMP)
     const int64_t nChunks = stList_length(graph->edgeEndChunks);
     if (nChunks == 0) return;
-    int64_t totalEE = (nChunks - 1) * ST_CACTUS_CHUNK_SIZE + graph->edgeEndChunkUsed;
-    if (nChunks == 1) {
-        totalEE = graph->edgeEndChunkUsed;
-    }
+    const int64_t totalEE = stCactusGraph_getTotalEdgeEnds(graph);
     if (totalEE < 4096 || omp_get_max_threads() <= 1 || omp_in_parallel()) {
         return;
     }
@@ -358,6 +674,23 @@ void stCactusGraph_parallelForEachInternalChainEnd(stCactusGraph *graph,
                 stCactusEdgeEnd *ee = &flatEE[ei];
                 if (stCactusEdgeEnd_getLink(ee) != NULL && !stCactusEdgeEnd_isChainEnd(ee)) {
                     evalFn(ee, tctx);
+                }
+            }
+            destroyThreadCtx(tctx);
+        }
+    } else {
+        #pragma omp parallel
+        {
+            void *tctx = createThreadCtx(sharedArg);
+            #pragma omp for schedule(dynamic, 1)
+            for (int64_t c = 0; c < nChunks; c++) {
+                stCactusEdgeEnd *flatEE = (stCactusEdgeEnd *)stList_get(graph->edgeEndChunks, c);
+                const int64_t cnt = stCactusGraph_getEdgeEndChunkUsed(graph, c, nChunks);
+                for (int64_t ei = 0; ei < cnt; ei++) {
+                    stCactusEdgeEnd *ee = &flatEE[ei];
+                    if (stCactusEdgeEnd_getLink(ee) != NULL && !stCactusEdgeEnd_isChainEnd(ee)) {
+                        evalFn(ee, tctx);
+                    }
                 }
             }
             destroyThreadCtx(tctx);
@@ -380,6 +713,7 @@ void stCactusGraph_destruct(stCactusGraph *graph) {
     stList_destruct(graph->nodeChunks);
     stList_destruct(graph->edgeEndChunks);
     stList_destruct(graph->edgeEndRawChunks);
+    free(graph->edgeEndChunkCounts);
     free(graph);
 }
 
@@ -445,17 +779,45 @@ void stCactusGraph_collapseToCactus(stCactusGraph *graph, void *(*mergeNodeObjec
     stCactusNode **nodes = st_malloc((nodeNumber > 0 ? nodeNumber : 1) * sizeof(stCactusNode *));
     int *offsets = st_malloc((nodeNumber + 1) * sizeof(int));
     int64_t edgeEndNumber = 0;
-    int64_t nodeIdCounter = 0;
-    for (stCactusNode *node = graph->firstNode; node != NULL; node = node->nextNode) {
-        node->index = nodeIdCounter;
-        nodes[nodeIdCounter] = node;
-        offsets[nodeIdCounter++] = edgeEndNumber;
-        stCactusNodeEdgeEndIt edgeEndIt = stCactusNode_getEdgeEndIt(node);
-        while (stCactusNodeEdgeEndIt_getNext(&edgeEndIt) != NULL) {
-            edgeEndNumber++;
+#if defined(_OPENMP)
+    if (nodeNumber >= 16384 && !omp_in_parallel() && omp_get_max_threads() > 1) {
+        int64_t nodeIdCounter = 0;
+        for (stCactusNode *node = graph->firstNode; node != NULL; node = node->nextNode) {
+            node->index = nodeIdCounter;
+            nodes[nodeIdCounter++] = node;
         }
+        assert(nodeIdCounter == nodeNumber);
+        #pragma omp parallel for schedule(static)
+        for (int64_t ni = 0; ni < nodeNumber; ni++) {
+            int deg = 0;
+            for (stCactusEdgeEnd *ee = nodes[ni]->head; ee != NULL; ee = ee->nEdgeEnd) {
+                deg++;
+            }
+            offsets[ni] = deg;
+        }
+        for (int64_t ni = 0; ni < nodeNumber; ni++) {
+            int deg = offsets[ni];
+            if (edgeEndNumber >= INT32_MAX) {
+                st_errAbort("Cactus graph has %" PRIi64 " edge ends, exceeding the limit of the 3-edge-connected component algorithm", edgeEndNumber);
+            }
+            offsets[ni] = (int)edgeEndNumber;
+            edgeEndNumber += deg;
+        }
+        offsets[nodeNumber] = (int)edgeEndNumber;
+    } else
+#endif
+    {
+        int64_t nodeIdCounter = 0;
+        for (stCactusNode *node = graph->firstNode; node != NULL; node = node->nextNode) {
+            node->index = nodeIdCounter;
+            nodes[nodeIdCounter] = node;
+            offsets[nodeIdCounter++] = (int)edgeEndNumber;
+            for (stCactusEdgeEnd *ee = node->head; ee != NULL; ee = ee->nEdgeEnd) {
+                edgeEndNumber++;
+            }
+        }
+        offsets[nodeNumber] = (int)edgeEndNumber;
     }
-    offsets[nodeNumber] = edgeEndNumber;
     if (edgeEndNumber >= INT32_MAX) {
         st_errAbort("Cactus graph has %" PRIi64 " edge ends, exceeding the limit of the 3-edge-connected component algorithm", edgeEndNumber);
     }
@@ -560,18 +922,22 @@ void stCactusGraphNodeIterator_destruct(stCactusGraphNodeIt *nodeIt) {
 }
 
 void stCactusGraph_unmarkCycles(stCactusGraph *graph) {
-    stCactusGraphNodeIt *nodeIt = stCactusGraphNodeIterator_construct(graph);
-    stCactusNode *node;
-    while ((node = stCactusGraphNodeIterator_getNext(nodeIt)) != NULL) {
-        stCactusNodeEdgeEndIt edgeEndIt = stCactusNode_getEdgeEndIt(node);
-        stCactusEdgeEnd *edgeEnd;
-        while ((edgeEnd = stCactusNodeEdgeEndIt_getNext(&edgeEndIt)) != NULL) {
-            stCactusEdgeEnd_setIsChainEnd(edgeEnd, 0);
-            stCactusEdgeEnd_setLink(edgeEnd, NULL);
-            stCactusEdgeEnd_setLinkOrientation(edgeEnd, 0);
+    const int64_t nChunks = stList_length(graph->edgeEndChunks);
+    const int64_t totalEE = stCactusGraph_getTotalEdgeEnds(graph);
+#if defined(_OPENMP)
+    const bool doPar = (totalEE >= 16384 && omp_get_max_threads() > 1 && !omp_in_parallel());
+#endif
+    for (int64_t c = 0; c < nChunks; c++) {
+        stCactusEdgeEnd *flatEE = (stCactusEdgeEnd *)stList_get(graph->edgeEndChunks, c);
+        const int64_t cnt = stCactusGraph_getEdgeEndChunkUsed(graph, c, nChunks);
+#if defined(_OPENMP)
+        #pragma omp parallel for schedule(static) if(doPar && cnt >= 4096)
+#endif
+        for (int64_t ei = 0; ei < cnt; ei++) {
+            flatEE[ei].linkAndFlags = 0;
         }
     }
-    stCactusGraphNodeIterator_destruct(nodeIt);
+    graph->hasPredicateMemo = 0;
 }
 
 static void makeChain(stCactusEdgeEnd *edgeEnd, stCactusEdgeEnd *edgeEnd2, PtrStack *chainPath) {
@@ -857,6 +1223,15 @@ static void stCactusEdgeEnd_mergeIncidentNodesInMarkedCactusGraph(stCactusGraph 
     }
 }
 
+static inline bool evalEdgeEndNotInChain(stCactusEdgeEnd *ee,
+        bool (*endIsNotInChain)(stCactusEdgeEnd *, void *extraArg), void *extraArg) {
+    uintptr_t f = ee->linkAndFlags;
+    if (f & (uintptr_t)4) {
+        return (f & (uintptr_t)8) != 0;
+    }
+    return endIsNotInChain(ee, extraArg);
+}
+
 static bool getNestedEdgeEndsNotInChain(stCactusEdgeEnd *edgeEnd,
         stCactusEdgeEnd **leftEdgeEnd, stCactusEdgeEnd **rightEdgeEnd,
         bool (*endIsNotInChain)(stCactusEdgeEnd *, void *extraArg), void *extraArg) {
@@ -871,13 +1246,13 @@ static bool getNestedEdgeEndsNotInChain(stCactusEdgeEnd *edgeEnd,
         *rightEdgeEnd = stCactusEdgeEnd_getOtherEdgeEnd(edgeEnd);
         if(stCactusEdgeEnd_isChainEnd(*rightEdgeEnd)) { //looped to beginning of chain
             return stCactusEdgeEnd_getNode(*leftEdgeEnd) != stCactusEdgeEnd_getNode(*rightEdgeEnd) &&
-                    (stCactusEdgeEnd_isChainEnd(*leftEdgeEnd) || endIsNotInChain(*leftEdgeEnd, extraArg)); //We have distinct node to merge and the left end is a chain.
+                    (stCactusEdgeEnd_isChainEnd(*leftEdgeEnd) || evalEdgeEndNotInChain(*leftEdgeEnd, endIsNotInChain, extraArg)); //We have distinct node to merge and the left end is a chain.
         }
-        if(endIsNotInChain(*rightEdgeEnd, extraArg)) {
+        if(evalEdgeEndNotInChain(*rightEdgeEnd, endIsNotInChain, extraArg)) {
             return 1;
         }
         edgeEnd = stCactusEdgeEnd_getLink(*rightEdgeEnd);
-        if(endIsNotInChain(edgeEnd, extraArg)) {
+        if(evalEdgeEndNotInChain(edgeEnd, endIsNotInChain, extraArg)) {
             *leftEdgeEnd = edgeEnd;
         }
     }

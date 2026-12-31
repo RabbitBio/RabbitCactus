@@ -40,6 +40,37 @@ static int32_t g_post_bar_num_cpus = 0;
 static int32_t g_post_bar_cpus[256];
 static int32_t g_granted_bar_team_size = 1;
 
+#if defined(__linux__)
+static cpu_set_t g_startup_cpuset;
+static int g_has_startup_cpuset = 0;
+static cpu_set_t g_last_applied_cpuset;
+static int g_has_last_applied_cpuset = 0;
+
+__attribute__((constructor))
+static void rc_capture_startup_cpuset(void) {
+    CPU_ZERO(&g_startup_cpuset);
+    if (sched_getaffinity(0, sizeof(g_startup_cpuset), &g_startup_cpuset) == 0 &&
+        CPU_COUNT(&g_startup_cpuset) > 0) {
+        g_has_startup_cpuset = 1;
+    }
+}
+
+/* If OMP_PROC_BIND pinned the master thread to 1 core during CAF OpenMP regions,
+ * restore the full multi-core mask before BAR spawns its stThreadPool pthreads. */
+static void rc_ensure_multicore_before_bar(void) {
+    const cpu_set_t *target = g_has_last_applied_cpuset
+        ? &g_last_applied_cpuset
+        : (g_has_startup_cpuset ? &g_startup_cpuset : NULL);
+    if (target == NULL) return;
+    cpu_set_t cur;
+    CPU_ZERO(&cur);
+    if (sched_getaffinity(0, sizeof(cur), &cur) == 0 &&
+        CPU_COUNT(&cur) < CPU_COUNT(target)) {
+        (void)sched_setaffinity(0, sizeof(*target), target);
+    }
+}
+#endif
+
 int rc_cons_granted_bar_team_size(void) {
     return (int)g_granted_bar_team_size;
 }
@@ -58,6 +89,8 @@ static void rc_apply_threads_and_affinity(int32_t threads, int32_t num_cpus, con
             int c = cpus[i];
             if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &cs);
         }
+        g_last_applied_cpuset = cs;
+        g_has_last_applied_cpuset = 1;
         (void)sched_setaffinity(0, sizeof(cs), &cs);
 #if defined(_OPENMP)
         #pragma omp parallel num_threads(threads)
@@ -144,17 +177,30 @@ static int rc_write_exact(int fd, const void *src, size_t len) {
 void rc_cons_elastic_bar_handshake(void) {
     const char *nfd_str = getenv("RC_CONS_BAR_NOTIFY_FD");
     const char *afd_str = getenv("RC_CONS_BAR_ACK_FD");
-    if (!nfd_str || !nfd_str[0] || !afd_str || !afd_str[0]) return;
+    if (!nfd_str || !nfd_str[0] || !afd_str || !afd_str[0]) {
+#if defined(__linux__)
+        rc_ensure_multicore_before_bar();
+#endif
+        return;
+    }
 
     int nfd = atoi(nfd_str);
     int afd = atoi(afd_str);
-    if (nfd < 0 || afd < 0) return;
+    if (nfd < 0 || afd < 0) {
+#if defined(__linux__)
+        rc_ensure_multicore_before_bar();
+#endif
+        return;
+    }
 
     uint8_t tag = (uint8_t)'B';
     int wrc = rc_write_exact(nfd, &tag, 1);
     close(nfd);
     if (wrc != 0) {
         close(afd);
+#if defined(__linux__)
+        rc_ensure_multicore_before_bar();
+#endif
         return;
     }
 
@@ -162,7 +208,12 @@ void rc_cons_elastic_bar_handshake(void) {
     memset(&grant, 0, sizeof(grant));
     int rrc = rc_read_exact(afd, &grant, sizeof(grant));
     close(afd);
-    if (rrc != 0 || grant.granted_threads <= 0) return;
+    if (rrc != 0 || grant.granted_threads <= 0) {
+#if defined(__linux__)
+        rc_ensure_multicore_before_bar();
+#endif
+        return;
+    }
 
     rc_apply_threads_and_affinity(grant.granted_threads, grant.num_cpus, grant.cpus);
     g_granted_bar_team_size = (grant.bar_team_size >= 2) ? grant.bar_team_size : 1;

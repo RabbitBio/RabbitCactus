@@ -14,6 +14,8 @@
 #ifndef SONLIBRANDOM_H_
 #define SONLIBRANDOM_H_
 
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -55,6 +57,10 @@ double st_random(void);
  * (mathematically identical to calling st_random() n times).
  */
 void st_randomSkip(int64_t n);
+
+uint64_t st_randomGetState(void);
+
+void st_randomSetState(uint64_t state);
 
 /*
  * Returns a random value from a list.

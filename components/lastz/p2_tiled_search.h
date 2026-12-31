@@ -2090,6 +2090,10 @@ static __attribute__((hot, noinline, flatten)) void p2_mt_pass1b_worker(
     const int xdrop8_safe    = ctx->xdrop8_safe;
     const int has_sentinel   = (ctx->t_has_sent | ctx->q_has_sent);
     const int16_t * restrict msub64 = ctx->msub64;
+#if !defined(__AVX512BW__)
+    (void)xDrop; (void)hsp_s; (void)max_sub;
+    (void)xdrop8_safe; (void)has_sentinel; (void)msub64;
+#endif
 
     const uint32_t ry_buckets = pt->ry_buckets;
     const uint32_t ag_bits    = pt->ag_bits;
@@ -2817,6 +2821,10 @@ static __attribute__((hot, noinline)) P2_NO_PGO_UNROLL void p2_eval_tg_batch_lea
     const int32_t max_sub     = ctx->max_sub;
     const int xdrop8_safe     = ctx->xdrop8_safe;
     const int16_t * restrict msub64 = ctx->msub64;
+#if !defined(__AVX512BW__)
+    (void)xDrop; (void)hsp_s; (void)max_sub;
+    (void)xdrop8_safe; (void)msub64;
+#endif
     const uint32_t sb_p2_base = bctx->sb_p2_base;
     const uint32_t w_shift    = bctx->w_shift;
     const uint32_t w_size     = bctx->w_size;
@@ -4283,7 +4291,9 @@ static void p2_search_csr_mt(
     cli_pool_parallel_run(p2_csr_mt_worker, &job, nth);
 }
 
+#ifdef RC_ENABLE_CUDA
 #include "p2_cuda_hybrid.h"
+#endif
 
 static void p2_search_strand_mt(
     FastCliEngine *ctx,

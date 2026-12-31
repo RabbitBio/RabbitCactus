@@ -1,17 +1,35 @@
 CXX ?= g++
 AR  ?= ar
 ISA ?= native
+UNAME_M := $(shell uname -m)
 
-ifeq ($(ISA),scalar)
-    ISA_FLAGS := -mno-sse3
-else ifeq ($(ISA),avx2)
-    ISA_FLAGS := -mavx2 -mfma -mbmi2 -mpopcnt
+ifeq ($(UNAME_M),aarch64)
+  ARMV9_CPU_FLAGS := $(shell $(CXX) -mcpu=hip12 -x c++ -c /dev/null -o /dev/null 2>/dev/null && echo -mcpu=hip12 || echo -march=armv9-a+sve2)
+  ifeq ($(ISA),armv9)
+    ISA_FLAGS := $(ARMV9_CPU_FLAGS)
+  else ifeq ($(ISA),armv9-nosme)
+    ISA_FLAGS := $(ARMV9_CPU_FLAGS)
+  else ifeq ($(ISA),armv8)
+    ISA_FLAGS := -march=armv8.2-a+dotprod
+  else ifeq ($(ISA),scalar)
+    ISA_FLAGS := -march=armv8-a
+  else
+    ISA_FLAGS := -mcpu=native
+  endif
 else
+  ifeq ($(ISA),scalar)
+    ISA_FLAGS := -mno-sse3
+  else ifeq ($(ISA),avx2)
+    ISA_FLAGS := -mavx2 -mfma -mbmi2 -mpopcnt
+  else
     ISA_FLAGS := -march=native
+  endif
 endif
 
-CXXFLAGS ?= -O3 -std=c++17 -fopenmp $(ISA_FLAGS) -fPIC -DNDEBUG -I../../include
-LDFLAGS  ?= -fopenmp
+EXTRA_CXXFLAGS ?=
+EXTRA_LDFLAGS  ?=
+CXXFLAGS ?= -O3 -std=c++17 -fopenmp $(ISA_FLAGS) -fPIC -DNDEBUG -I../../include $(EXTRA_CXXFLAGS)
+LDFLAGS  ?= -fopenmp $(EXTRA_LDFLAGS)
 
 RED_CORE_SRCS := \
     src/exception/FileDoesNotExistException.cpp \

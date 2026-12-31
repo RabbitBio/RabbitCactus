@@ -592,17 +592,28 @@ void end_check(End *end) {
 
 Cap *end_getCapForEvent(End *end, Name eventName) {
     /*
-     * Get the cap for a given event.
+     * Get the cap for a given event (zero-malloc direct linked-list walk).
      */
-    End_InstanceIterator *it = end_getInstanceIterator(end);
-    Cap *cap;
-    while ((cap = end_getNext(it)) != NULL) {
-        if (event_getName(cap_getEvent(cap)) == eventName) {
-            end_destructInstanceIterator(it);
-            return cap;
+    if (end_partOfBlock(end)) {
+        Block *block = end_getBlock(end);
+        bool bOrient = block_getOrientation(block);
+        bool side = end_getSide(end);
+        for (Segment *s = block_getContents(block)->firstSegment; s != NULL; s = segment_getContents(s)->nSegment) {
+            if (event_getName(segment_getEvent(s)) == eventName) {
+                Segment *seg = (bOrient == segment_getOrientation(s)) ? s : segment_getReverse(s);
+                Cap *cap = side ? segment_get5Cap(seg) : segment_get3Cap(seg);
+                assert(cap_getEnd(cap) == end);
+                return cap;
+            }
+        }
+        return NULL;
+    }
+    bool orient = end_getOrientation(end);
+    for (Cap *c = end_getContents(end)->firstCap; c != NULL; c = cap_getContents(c)->nCap) {
+        if (event_getName(cap_getEvent(c)) == eventName) {
+            return orient ? c : cap_getReverse(c);
         }
     }
-    end_destructInstanceIterator(it);
     return NULL;
 }
 

@@ -153,6 +153,7 @@ struct B10kCoordConfig {
     uint32_t maxConsPerNode = 0;     /* Phase 1.3: 0 = auto max(1, nodeMemGiB / consMemSlotGiB) */
     uint32_t consMemSlotGiB = 180u;  /* Phase 1.3: GiB RAM budget per concurrent consolidated on a node */
     uint32_t maxBarHelpers  = 32u;   /* Phase 3.1 promoted: max Dist-BAR helper ranks (1..64) */
+    double   barWaitMaxSec  = 60.0;  /* Phase 1: tiered Dist-BAR wait cap (5s@75%, 20s@50%, 60s@>=1) */
 };
 
 struct B10kCoordStats {
@@ -203,6 +204,9 @@ public:
     std::vector<std::pair<int, RcCtrlMsg>> handleMessage(int srcRank,
                                                          const RcCtrlMsg &msg,
                                                          std::vector<uint32_t> &outGcEvents);
+
+    bool hasPendingBarReqs() const noexcept { return !pendingBarReqs_.empty(); }
+    std::vector<std::pair<int, RcCtrlMsg>> pollBarTimeouts(double nowSec);
 
     bool isAllDone() const noexcept {
         return completedAncestors_ >= nAnc_ ||
@@ -259,6 +263,7 @@ private:
         std::vector<uint32_t> ogEvIds;
         std::vector<bool>     igUnmasked;
         std::vector<bool>     igUnmaskQueued;
+        uint16_t              igCustomUnmaskMask = 0; /* bit k=1 iff slot k (<16) wrote custom unmask_<ig>.fa */
         std::vector<uint32_t> igEffChunks;
         uint32_t              missingFullDeps = 0;
 
@@ -346,6 +351,7 @@ private:
         int      ownerRank  = 0;
         uint32_t ancIdx     = 0;
         uint32_t maxHelpers = 1;
+        double   reqTimeSec = -1.0;
     };
 
     static inline uint64_t targetChunkKey(uint32_t evId, uint32_t chunkA) {
@@ -376,13 +382,14 @@ private:
     void releaseNodeConsSlotIfIdle(int rank);
     void syncRankAlignHist(int rank);
     bool hasHigherOrEqualQueuedAlign(uint32_t reqDist);
+    bool hasStrictlyHigherQueuedAlign(uint32_t reqDist);
     bool shouldDeferAlignForBarPreempt(uint32_t candDist);
     uint32_t countInFlightEligibleForBar(uint32_t reqDist, bool includeAllNonCons) const;
 
     bool tryDispatchAlign(int rank, RcCtrlMsg &outMsg);
     bool tryDispatchCons(int rank, RcCtrlMsg &outMsg);
     void wakeWaitingWorkers(std::vector<std::pair<int, RcCtrlMsg>> &replies);
-    void tryServePendingBarReqs(std::vector<std::pair<int, RcCtrlMsg>> &replies);
+    void tryServePendingBarReqs(std::vector<std::pair<int, RcCtrlMsg>> &replies, double nowSec = -1.0);
 
     B10kCoordConfig cfg_;
     uint32_t effWorkerRanks_     = 1;

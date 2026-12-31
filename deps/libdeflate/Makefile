@@ -1,19 +1,38 @@
 CC ?= gcc
 ISA ?= native
-ifeq ($(ISA),scalar)
-    ISA_FLAGS := -mno-sse3
-else ifeq ($(ISA),avx2)
-    ISA_FLAGS := -mavx2 -mbmi2 -mpopcnt
+UNAME_M := $(shell uname -m)
+ifeq ($(UNAME_M),aarch64)
+  ARMV9_CPU_FLAGS := $(shell $(CC) -mcpu=hip12 -x c -c /dev/null -o /dev/null 2>/dev/null && echo -mcpu=hip12 || echo -march=armv9-a+sve2)
+  ifeq ($(ISA),armv9)
+    ISA_FLAGS := $(ARMV9_CPU_FLAGS)
+  else ifeq ($(ISA),armv9-nosme)
+    ISA_FLAGS := $(ARMV9_CPU_FLAGS)
+  else ifeq ($(ISA),armv8)
+    ISA_FLAGS := -march=armv8.2-a+dotprod
+  else ifeq ($(ISA),scalar)
+    ISA_FLAGS := -march=armv8-a
+  else
+    ISA_FLAGS := -mcpu=native
+  endif
+  ASM_COMPAT_DEFS :=
+  ARCH_SRCS := $(wildcard lib/arm/*.c)
 else
+  ifeq ($(ISA),scalar)
+    ISA_FLAGS := -mno-sse3
+  else ifeq ($(ISA),avx2)
+    ISA_FLAGS := -mavx2 -mbmi2 -mpopcnt
+  else
     ISA_FLAGS := -march=native
+  endif
+  ASM_NO_VPCLMUL  := $(shell printf 'void f(void){__asm__("vpclmulqdq $$0,%%zmm0,%%zmm0,%%zmm0");}\n' | $(CC) -mavx512vl -mvpclmulqdq -x c -c - -o /dev/null 2>/dev/null || echo -DLIBDEFLATE_ASSEMBLER_DOES_NOT_SUPPORT_VPCLMULQDQ)
+  ASM_NO_AVX512VN := $(shell printf 'void f(void){__asm__("vpdpbusd %%zmm0,%%zmm0,%%zmm0");}\n' | $(CC) -mavx512vnni -x c -c - -o /dev/null 2>/dev/null || echo -DLIBDEFLATE_ASSEMBLER_DOES_NOT_SUPPORT_AVX512VNNI)
+  ASM_NO_AVXVNNI  := $(shell printf 'void f(void){__asm__("{vex} vpdpbusd %%ymm0,%%ymm0,%%ymm0");}\n' | $(CC) -mavxvnni -x c -c - -o /dev/null 2>/dev/null || echo -DLIBDEFLATE_ASSEMBLER_DOES_NOT_SUPPORT_AVX_VNNI)
+  ASM_COMPAT_DEFS := $(ASM_NO_VPCLMUL) $(ASM_NO_AVX512VN) $(ASM_NO_AVXVNNI)
+  ARCH_SRCS := $(wildcard lib/x86/*.c)
 endif
 
-ASM_NO_VPCLMUL  := $(shell printf 'void f(void){__asm__("vpclmulqdq $$0,%%zmm0,%%zmm0,%%zmm0");}\n' | $(CC) -mavx512vl -mvpclmulqdq -x c -c - -o /dev/null 2>/dev/null || echo -DLIBDEFLATE_ASSEMBLER_DOES_NOT_SUPPORT_VPCLMULQDQ)
-ASM_NO_AVX512VN := $(shell printf 'void f(void){__asm__("vpdpbusd %%zmm0,%%zmm0,%%zmm0");}\n' | $(CC) -mavx512vnni -x c -c - -o /dev/null 2>/dev/null || echo -DLIBDEFLATE_ASSEMBLER_DOES_NOT_SUPPORT_AVX512VNNI)
-ASM_NO_AVXVNNI  := $(shell printf 'void f(void){__asm__("{vex} vpdpbusd %%ymm0,%%ymm0,%%ymm0");}\n' | $(CC) -mavxvnni -x c -c - -o /dev/null 2>/dev/null || echo -DLIBDEFLATE_ASSEMBLER_DOES_NOT_SUPPORT_AVX_VNNI)
-ASM_COMPAT_DEFS := $(ASM_NO_VPCLMUL) $(ASM_NO_AVX512VN) $(ASM_NO_AVXVNNI)
-
-CFLAGS ?= -O3 $(ISA_FLAGS) $(ASM_COMPAT_DEFS) -DNDEBUG -fPIC -I. -Ilib -w
+EXTRA_CFLAGS ?=
+CFLAGS ?= -O3 $(ISA_FLAGS) $(ASM_COMPAT_DEFS) -DNDEBUG -fPIC -I. -Ilib -w $(EXTRA_CFLAGS)
 AR ?= ar
 
 SRCS := \
@@ -26,8 +45,7 @@ SRCS := \
     lib/utils.c \
     lib/zlib_compress.c \
     lib/zlib_decompress.c \
-    $(wildcard lib/x86/*.c) \
-    $(wildcard lib/arm/*.c)
+    $(ARCH_SRCS)
 
 OBJS := $(SRCS:.c=.o)
 

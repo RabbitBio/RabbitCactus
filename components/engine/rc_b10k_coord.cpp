@@ -106,6 +106,7 @@ void B10kDagCoordinator::init(const ProgressivePlan &plan,
 
         nd.igUnmasked.assign(sp.ingroups.size(), !cfg_.needUnmask);
         nd.igUnmaskQueued.assign(sp.ingroups.size(), false);
+        nd.igCustomUnmaskMask = 0;
         nd.igEffChunks.assign(sp.ingroups.size(), 0u);
 
         const size_t nIgPairs = sp.ingroupPairs.size();
@@ -667,22 +668,75 @@ bool B10kDagCoordinator::hasHigherOrEqualQueuedAlign(uint32_t reqDist) {
     return false;
 }
 
+bool B10kDagCoordinator::hasStrictlyHigherQueuedAlign(uint32_t reqDist) {
+    /* On wide trees that still have queued Level-1 whole-ancestor work (e.g., 5,000-bird wide phase),
+     * never preempt equal-depth siblings; once in the narrow Level-2 phase (readyLocalAncLiveCount_ == 0,
+     * e.g. 10-bird or top spine of 5,000-bird), allow equal-depth Level-2 siblings (e.g. Anc4 vs Anc3)
+     * to preempt into 16-Die Dist-BAR while strictly deeper (> reqDist) work still takes precedence! */
+    if (readyLocalAncLiveCount_ > 0u) {
+        return hasHigherOrEqualQueuedAlign(reqDist);
+    }
+    if (!leafQueue_.empty()) return true;
+    for (const auto &tt : trimQueue_) {
+        if (ancs_[tt.ancIdx].distToRoot > reqDist) return true;
+    }
+    for (const auto &u : unmaskQueue_) {
+        if (ancs_[u.first].distToRoot > reqDist) return true;
+    }
+    while (!batchHeap_.empty() && batches_[batchHeap_.top()].dispatched) {
+        batchHeap_.pop();
+    }
+    if (!batchHeap_.empty() && batches_[batchHeap_.top()].distToRoot > reqDist) return true;
+
+    while (!readyLocalAncHeap_.empty()) {
+        uint32_t c = readyLocalAncHeap_.top();
+        if (ancs_[c].state == kAncWaiting && ancs_[c].inReadyLocalQ) {
+            if (ancs_[c].distToRoot > reqDist) return true;
+            break;
+        }
+        readyLocalAncHeap_.pop();
+    }
+    while (!readyPartialAncHeap_.empty()) {
+        uint32_t c = readyPartialAncHeap_.top();
+        if (ancs_[c].state != kAncWaiting) {
+            readyPartialAncHeap_.pop();
+            continue;
+        }
+        if (ancs_[c].distToRoot <= reqDist) break;
+        bool hasRunnable = false;
+        const auto &nd = ancs_[c];
+        for (const auto &pr : ingroupPairsMeta_[c]) {
+            if (eventReady_[pr.first] && eventReady_[pr.second]) { hasRunnable = true; break; }
+        }
+        if (!hasRunnable && !nd.ogEvIds.empty()) {
+            for (uint32_t igId : nd.igEvIds) {
+                if (eventReady_[igId] && eventReady_[nd.ogEvIds[0]]) { hasRunnable = true; break; }
+            }
+        }
+        if (hasRunnable) return true;
+        readyPartialAncHeap_.pop();
+    }
+    return false;
+}
+
 bool B10kDagCoordinator::shouldDeferAlignForBarPreempt(uint32_t candDist) {
     if (pendingBarReqs_.empty() || effWorkerRanks_ < 2u) return false;
     if (cfg_.forceDistBar) return (candDist != UINT32_MAX);
     if (!cfg_.allowOppDistBar) return false;
     const uint32_t reqDist = ancs_[pendingBarReqs_.front().ancIdx].distToRoot;
-    if (candDist >= reqDist) return false;
-    return !hasHigherOrEqualQueuedAlign(reqDist);
+    const bool allowEqualPreempt = (readyLocalAncLiveCount_ == 0u);
+    if (allowEqualPreempt ? (candDist > reqDist) : (candDist >= reqDist)) return false;
+    return !hasStrictlyHigherQueuedAlign(reqDist);
 }
 
 uint32_t B10kDagCoordinator::countInFlightEligibleForBar(uint32_t reqDist, bool includeAllNonCons) const {
     if (includeAllNonCons) {
-        /* Exclude leaves from forced wait only if leafQueue_ not empty? No: leaves finish fast and then pull work! */
         return totalNonConsAlignInFlight_;
     }
     uint32_t cnt = 0;
-    const size_t lim = std::min<size_t>(static_cast<size_t>(reqDist), nonConsAlignByDist_.size());
+    const size_t lim = std::min<size_t>(
+        static_cast<size_t>(reqDist) + (readyLocalAncLiveCount_ == 0u ? 1u : 0u),
+        nonConsAlignByDist_.size());
     for (size_t d = 0; d < lim; ++d) cnt += nonConsAlignByDist_[d];
     return cnt;
 }
@@ -728,12 +782,13 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
         if (tt.ancIdx < ancs_.size() && tt.ogSlot < ancs_[tt.ancIdx].igEvIds.size()) {
             recordEventTouch(ancs_[tt.ancIdx].igEvIds[tt.ogSlot], rank);
         }
-        outMsg      = RcCtrlMsg{};
-        outMsg.type = kCtrlAssignPairTrim;
-        outMsg.a    = tt.ancIdx;
-        outMsg.b    = tt.ogSlot;
-        outMsg.c    = tt.stage;
-        outMsg.d    = tt.numBatches;
+        outMsg       = RcCtrlMsg{};
+        outMsg.type  = kCtrlAssignPairTrim;
+        outMsg.flags = (tt.ancIdx < ancs_.size()) ? ancs_[tt.ancIdx].igCustomUnmaskMask : 0u;
+        outMsg.a     = tt.ancIdx;
+        outMsg.b     = tt.ogSlot;
+        outMsg.c     = tt.stage;
+        outMsg.d     = tt.numBatches;
         return true;
     }
 
@@ -895,9 +950,10 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
         recordEventTouch(bi.tgtEvId, rank);
         recordEventTouch(bi.qryEvId, rank);
 
-        outMsg      = RcCtrlMsg{};
-        outMsg.type = kCtrlAssignBatch;
-        outMsg.a    = bi.batchId;
+        outMsg       = RcCtrlMsg{};
+        outMsg.type  = kCtrlAssignBatch;
+        outMsg.flags = (bi.ancIdx < ancs_.size()) ? ancs_[bi.ancIdx].igCustomUnmaskMask : 0u;
+        outMsg.a     = bi.batchId;
         outMsg.b    = bi.ancIdx;
         outMsg.c    = bi.pairEncoded;
         outMsg.d    = bi.chunkA;
@@ -956,9 +1012,9 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
 
     uint32_t nextAnc = UINT32_MAX;
     if (!pendingBarReqs_.empty()) {
-        /* If a critical-path BAR helper gather is active, avoid launching lower-priority new ancestors! */
+        /* If a critical-path BAR helper gather is active, avoid launching lower-or-equal priority new ancestors! */
         const uint32_t reqDist = ancs_[pendingBarReqs_.front().ancIdx].distToRoot;
-        if (cfg_.forceDistBar || (cfg_.allowOppDistBar && !hasHigherOrEqualQueuedAlign(reqDist))) {
+        if (cfg_.forceDistBar || (cfg_.allowOppDistBar && !hasStrictlyHigherQueuedAlign(reqDist))) {
             return false;
         }
     }
@@ -1036,7 +1092,7 @@ bool B10kDagCoordinator::tryDispatchCons(int rank, RcCtrlMsg &outMsg) {
     if (!pendingBarReqs_.empty()) {
         const uint32_t barDist  = ancs_[pendingBarReqs_.front().ancIdx].distToRoot;
         const uint32_t consDist = ancs_[consHeap_.top()].distToRoot;
-        if (cfg_.forceDistBar || (cfg_.allowOppDistBar && consDist < barDist)) {
+        if (cfg_.forceDistBar || (cfg_.allowOppDistBar && consDist <= barDist)) {
             return false;
         }
     }
@@ -1061,9 +1117,10 @@ bool B10kDagCoordinator::tryDispatchCons(int rank, RcCtrlMsg &outMsg) {
     for (uint32_t id : nd.igEvIds) recordEventTouch(id, rank);
     for (uint32_t id : nd.ogEvIds) recordEventTouch(id, rank);
 
-    outMsg      = RcCtrlMsg{};
-    outMsg.type = kCtrlAssignCons;
-    outMsg.a    = ancIdx;
+    outMsg       = RcCtrlMsg{};
+    outMsg.type  = kCtrlAssignCons;
+    outMsg.flags = nd.igCustomUnmaskMask;
+    outMsg.a     = ancIdx;
     outMsg.b    = static_cast<uint32_t>(nd.igPairNumBatches.size());
     outMsg.c    = (cfg_.forceDistBar || cfg_.allowOppDistBar) ? 1u : 0u;
     /* Pack up to 4 ingroup pair batch counts in u0/u1 & up to 8 ogChain stage counts in u2
@@ -1082,31 +1139,47 @@ bool B10kDagCoordinator::tryDispatchCons(int rank, RcCtrlMsg &outMsg) {
     return true;
 }
 
-void B10kDagCoordinator::tryServePendingBarReqs(std::vector<std::pair<int, RcCtrlMsg>> &replies) {
+std::vector<std::pair<int, RcCtrlMsg>> B10kDagCoordinator::pollBarTimeouts(double nowSec) {
+    std::vector<std::pair<int, RcCtrlMsg>> replies;
+    if (pendingBarReqs_.empty()) return replies;
+    tryServePendingBarReqs(replies, nowSec);
+    if (!replies.empty() && pendingBarReqs_.empty()) {
+        wakeWaitingWorkers(replies);
+    }
+    return replies;
+}
+
+void B10kDagCoordinator::tryServePendingBarReqs(std::vector<std::pair<int, RcCtrlMsg>> &replies, double nowSec) {
     while (!pendingBarReqs_.empty()) {
-        PendingBarReq req = pendingBarReqs_.front();
+        PendingBarReq &req = pendingBarReqs_.front();
+        if (nowSec > 0.0 && req.reqTimeSec < 0.0) {
+            req.reqTimeSec = nowSec;
+        }
 
         if (fatalError_ || isAllDone()) {
+            PendingBarReq copy = req;
             pendingBarReqs_.pop_front();
             RcCtrlMsg gm{};
             gm.type = kCtrlGrantBarHelpers;
-            gm.a    = req.ancIdx;
+            gm.a    = copy.ancIdx;
             std::vector<int> emptyH;
             packBarHelperRanksSlice(gm, emptyH, 0u);
-            replies.emplace_back(req.ownerRank, gm);
+            replies.emplace_back(copy.ownerRank, gm);
             continue;
         }
 
         const uint32_t reqDist = ancs_[req.ancIdx].distToRoot;
         const bool noQueuedAlignWork = (leafQueue_.empty() && unmaskQueue_.empty() && trimQueue_.empty() &&
                                         pendingBatchCount_ == 0 && readyLocalAncLiveCount_ == 0);
-        const bool highPriBar = !hasHigherOrEqualQueuedAlign(reqDist);
-        /* P0 Critical-Path Preemptive Dist-BAR:
-         * Grant idle helpers whenever (a) RC_MPI_DIST_BAR=1 is forced, (b) no align work is queued
-         * (even if 1-2 ranks are still draining in-flight align!), or (c) this BAR ancestor is on the
-         * strict critical path (distToRoot strictly exceeds all queued align work)! */
-        const bool wantHelpers = (effWorkerRanks_ >= 2u) &&
-                                 (cfg_.forceDistBar || (cfg_.allowOppDistBar && (noQueuedAlignWork || highPriBar)));
+        const bool highPriBar = !hasStrictlyHigherQueuedAlign(reqDist);
+        /* P0 Critical-Path Preemptive Dist-BAR + Bounded Wait Cap:
+         * 1. Preempt/wait briefly for draining in-flight align peers whenever (a) RC_MPI_DIST_BAR=1
+         *    is forced, (b) no align work is queued, or (c) no strictly deeper align work is queued
+         *    (allows equal-depth siblings like Anc4 vs Anc3 to share 16-Die Dist-BAR!).
+         * 2. Cap wait time (cfg_.barWaitMaxSec) so a single slow LASTZ microbatch never stalls
+         *    the BAR owner and 14 already-parked helper dies for hundreds of seconds! */
+        const bool preemptForBar = cfg_.forceDistBar || (cfg_.allowOppDistBar && (noQueuedAlignWork || highPriBar));
+        const bool wantHelpers   = (effWorkerRanks_ >= 2u) && (preemptForBar || cfg_.allowOppDistBar);
 
         const uint32_t cap = std::min<uint32_t>(req.maxHelpers, std::min<uint32_t>(cfg_.maxBarHelpers, kMaxBarHelpers));
 
@@ -1127,11 +1200,27 @@ void B10kDagCoordinator::tryServePendingBarReqs(std::vector<std::pair<int, RcCtr
             parkedAlignList_.resize(keep);
         }
 
-        if (wantHelpers && parkedEligible < cap) {
+        bool waitTimedOut = false;
+        if (nowSec > 0.0 && req.reqTimeSec > 0.0 && cfg_.barWaitMaxSec > 0.0) {
+            const double elapsed = nowSec - req.reqTimeSec;
+            const uint32_t quorumHigh = std::max<uint32_t>(1u, (cap * 3u) / 4u);
+            const uint32_t quorumMid  = std::max<uint32_t>(1u, cap / 2u);
+            if (parkedEligible >= quorumHigh && elapsed >= std::min(5.0, cfg_.barWaitMaxSec)) {
+                waitTimedOut = true;
+            } else if (parkedEligible >= quorumMid && elapsed >= std::min(20.0, cfg_.barWaitMaxSec)) {
+                waitTimedOut = true;
+            } else if (parkedEligible >= 1u && elapsed >= cfg_.barWaitMaxSec) {
+                waitTimedOut = true;
+            } else if (parkedEligible == 0u && !cfg_.forceDistBar && elapsed >= cfg_.barWaitMaxSec * 1.25) {
+                waitTimedOut = true;
+            }
+        }
+
+        if (preemptForBar && parkedEligible < cap && !waitTimedOut) {
             const bool includeAllNonCons = cfg_.forceDistBar || noQueuedAlignWork;
             const uint32_t inFlightEligible = countInFlightEligibleForBar(reqDist, includeAllNonCons);
             if (inFlightEligible > 0u) {
-                /* Wait briefly (~1 microbatch) for active lower-priority/draining non-cons peers
+                /* Wait briefly (bounded by barWaitMaxSec) for active draining non-cons peers
                  * to finish their single in-flight task and join this critical-path BAR team! */
                 break;
             }
@@ -1145,33 +1234,42 @@ void B10kDagCoordinator::tryServePendingBarReqs(std::vector<std::pair<int, RcCtr
 
         std::vector<int> helpers;
         if (wantHelpers && cap > 0u && parkedEligible > 0u) {
+            const uint32_t ownerNodeId = ranks_[static_cast<size_t>(req.ownerRank)].nodeId;
             helpers.reserve(std::min<uint32_t>(cap, parkedEligible));
-            size_t keep = 0;
-            for (size_t i = 0; i < parkedAlignList_.size(); ++i) {
-                int r = parkedAlignList_[i];
-                auto &rs = ranks_[static_cast<size_t>(r)];
-                if (!rs.alignWaiting) continue;
-                if (helpers.size() < cap && r != req.ownerRank && !(cfg_.dedicatedCoord && r == 0) &&
-                    !rs.alignBusy && !rs.consBusy && rs.localAncCount == 0 && !rs.barHelperBusy) {
-                    releasePrevWarmTarget(r, UINT64_MAX);
-                    rs.alignWaiting  = false;
-                    rs.barHelperBusy = true;
-                    syncRankAlignHist(r);
-                    helpers.push_back(r);
-                    continue;
+            /* Prefer same-node idle dies first (Zero-ZSTD shared-memory intra-node Dist-BAR)
+             * before spilling over RDMA + ZSTD-1 to remote nodes! */
+            for (int pass = 0; pass < 2 && helpers.size() < cap; ++pass) {
+                size_t keep = 0;
+                for (size_t i = 0; i < parkedAlignList_.size(); ++i) {
+                    int r = parkedAlignList_[i];
+                    auto &rs = ranks_[static_cast<size_t>(r)];
+                    if (!rs.alignWaiting) continue;
+                    const bool sameNode = (rs.nodeId == ownerNodeId);
+                    if (helpers.size() < cap &&
+                        ((pass == 0 && sameNode) || (pass == 1 && !sameNode)) &&
+                        r != req.ownerRank && !(cfg_.dedicatedCoord && r == 0) &&
+                        !rs.alignBusy && !rs.consBusy && rs.localAncCount == 0 && !rs.barHelperBusy) {
+                        releasePrevWarmTarget(r, UINT64_MAX);
+                        rs.alignWaiting  = false;
+                        rs.barHelperBusy = true;
+                        syncRankAlignHist(r);
+                        helpers.push_back(r);
+                        continue;
+                    }
+                    parkedAlignList_[keep++] = r;
                 }
-                parkedAlignList_[keep++] = r;
+                parkedAlignList_.resize(keep);
             }
-            parkedAlignList_.resize(keep);
         }
 
+        PendingBarReq copy = req;
         pendingBarReqs_.pop_front();
 
         for (size_t i = 0; i < helpers.size(); ++i) {
             RcCtrlMsg hm{};
             hm.type = kCtrlAssignBarHelper;
-            hm.a    = req.ancIdx;
-            hm.b    = static_cast<uint32_t>(req.ownerRank);
+            hm.a    = copy.ancIdx;
+            hm.b    = static_cast<uint32_t>(copy.ownerRank);
             hm.c    = static_cast<uint32_t>(i + 1u);
             replies.emplace_back(helpers[i], hm);
         }
@@ -1179,16 +1277,16 @@ void B10kDagCoordinator::tryServePendingBarReqs(std::vector<std::pair<int, RcCtr
         if (helpers.empty()) {
             RcCtrlMsg gm{};
             gm.type = kCtrlGrantBarHelpers;
-            gm.a    = req.ancIdx;
+            gm.a    = copy.ancIdx;
             packBarHelperRanksSlice(gm, helpers, 0u);
-            replies.emplace_back(req.ownerRank, gm);
+            replies.emplace_back(copy.ownerRank, gm);
         } else {
             for (size_t off = 0; off < helpers.size(); off += 8u) {
                 RcCtrlMsg gm{};
                 gm.type = kCtrlGrantBarHelpers;
-                gm.a    = req.ancIdx;
+                gm.a    = copy.ancIdx;
                 packBarHelperRanksSlice(gm, helpers, off);
-                replies.emplace_back(req.ownerRank, gm);
+                replies.emplace_back(copy.ownerRank, gm);
             }
             ++stats_.distBarGrants;
             stats_.distBarHelperTotal += helpers.size();
@@ -1392,8 +1490,13 @@ std::vector<std::pair<int, RcCtrlMsg>> B10kDagCoordinator::handleMessage(
             if (inFlightAlignCount_ > 0) --inFlightAlignCount_;
             auto &nd = ancs_[msg.a];
             const uint32_t k = msg.b;
+            const bool hasCustom = (msg.flags != 0u);
+            if (hasCustom && k < 16u) {
+                nd.igCustomUnmaskMask |= static_cast<uint16_t>(1u << k);
+            }
             nd.igUnmasked[k]  = true;
-            nd.igEffChunks[k] = std::max<uint32_t>(1u, msg.c);
+            const uint32_t fallbackChunks = (k < nd.igEvIds.size()) ? eventNumChunks_[nd.igEvIds[k]] : 1u;
+            nd.igEffChunks[k] = (msg.c > 0u) ? msg.c : std::max<uint32_t>(1u, fallbackChunks);
             if (nd.ogChains[k].nextStage == 0) nd.ogChains[k].curQChunks = nd.igEffChunks[k];
             tryActivateAncestorLevel2Pairs(msg.a);
             checkAncestorReadyForCons(msg.a);
@@ -1541,8 +1644,8 @@ std::vector<std::pair<int, RcCtrlMsg>> B10kDagCoordinator::handleMessage(
             break;
         }
         case kCtrlReqBarHelpers: {
-            pendingBarReqs_.push_back(PendingBarReq{srcRank, msg.a, msg.b});
-            tryServePendingBarReqs(replies);
+            pendingBarReqs_.push_back(PendingBarReq{srcRank, msg.a, msg.b, -1.0});
+            tryServePendingBarReqs(replies, -1.0);
             if (pendingBarReqs_.empty()) {
                 wakeWaitingWorkers(replies);
             }

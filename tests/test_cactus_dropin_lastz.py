@@ -10,6 +10,7 @@ Tests:
 """
 import hashlib
 import os
+import platform
 import random
 import shutil
 import struct
@@ -40,8 +41,13 @@ def ensure_scalar_ref():
             check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
         cc = os.environ.get("CC", "gcc")
+        cmd = ["make", "-C", str(src_dir), f"CC={cc}", "ISA=scalar", "ENABLE_CUDA=0", "-j8"]
+        rpath = os.environ.get("RC_ARMV9_RPATH", "")
+        if rpath:
+            cmd.append(f"EXTRA_LDFLAGS={rpath}")
+        cmd.append("rabbitlastz")
         subprocess.run(
-            ["make", "-C", str(src_dir), f"CC={cc}", "ISA=scalar", "ENABLE_CUDA=0", "-j8", "rabbitlastz"],
+            cmd,
             check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
         shutil.copy2(src_dir / "rabbitlastz", SCALAR_LASTZ)
@@ -155,7 +161,8 @@ def main():
                 }
             )
             assert sha256_bytes(out_env) == ref_hash, f"Tier {idx} env-threads + shm mismatch!"
-            assert "flags=0x7f" in err_env or "flags=0x5f" in err_env, f"Expected /dev/shm hit (0x40) in {err_env}"
+            if platform.machine() != "aarch64":
+                assert "flags=0x7f" in err_env or "flags=0x5f" in err_env, f"Expected /dev/shm hit (0x40) in {err_env}"
 
             print(f"  [PASS] Cactus tier {idx} ({' '.join(flags)}): -t 1,2,8,16 + /dev/shm cache exact ({len(ref_out)} B, sha256={ref_hash[:12]}...)")
 

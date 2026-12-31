@@ -15,9 +15,12 @@ ifeq ($(origin CXX),default)
   endif
 endif
 MPICXX ?= mpicxx
+AR     ?= ar
+RANLIB ?= ranlib
 EXTRA_CFLAGS   ?=
 EXTRA_CXXFLAGS ?=
 EXTRA_LDFLAGS  ?=
+SIMDE_DIR      ?=
 
 ZSTD_DIR    := deps/zstd
 DEFLATE_DIR := deps/libdeflate
@@ -44,42 +47,42 @@ CHAL_BINS := \
 all: dropin
 
 deps:
-	$(MAKE) -C $(ZSTD_DIR) CC="$(CC)" ISA="$(ISA)" all
-	$(MAKE) -C $(DEFLATE_DIR) CC="$(CC)" ISA="$(ISA)" all
+	$(MAKE) -C $(ZSTD_DIR) CC="$(CC)" AR="$(AR)" ISA="$(ISA)" EXTRA_CFLAGS="$(EXTRA_CFLAGS)" all
+	$(MAKE) -C $(DEFLATE_DIR) CC="$(CC)" AR="$(AR)" ISA="$(ISA)" EXTRA_CFLAGS="$(EXTRA_CFLAGS)" all
 
 lastz:
-	$(MAKE) -C $(LASTZ_DIR) CC="$(CC)" ISA="$(ISA)" EXTRA_CFLAGS="$(EXTRA_CFLAGS)" EXTRA_LDFLAGS="$(EXTRA_LDFLAGS)" librc_lastz.a rabbitlastz rabbitlastz-fill bench_1core
+	$(MAKE) -C $(LASTZ_DIR) CC="$(CC)" AR="$(AR)" ISA="$(ISA)" EXTRA_CFLAGS="$(EXTRA_CFLAGS)" EXTRA_LDFLAGS="$(EXTRA_LDFLAGS)" librc_lastz.a rabbitlastz rabbitlastz-fill bench_1core
 	mkdir -p bin
 	cp -f $(LASTZ_DIR)/rabbitlastz bin/rabbitlastz
 	cp -f $(LASTZ_DIR)/rabbitlastz-fill bin/rabbitlastz-fill
 
 red:
-	$(MAKE) -C $(RED_DIR) CXX="$(CXX)" ISA="$(ISA)" all
+	$(MAKE) -C $(RED_DIR) CXX="$(CXX)" AR="$(AR)" ISA="$(ISA)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" EXTRA_LDFLAGS="$(EXTRA_LDFLAGS)" all
 	mkdir -p bin
 	cp -f $(RED_DIR)/rabbit-red bin/rabbit-red
 
 consolidated:
-	$(MAKE) -C $(CONS_DIR) CC="$(CC)" CXX="$(CXX)" ISA="$(ISA)" all
+	$(MAKE) -C $(CONS_DIR) CC="$(CC)" CXX="$(CXX)" AR="$(AR)" RANLIB="$(RANLIB)" ISA="$(ISA)" SIMDE_DIR="$(SIMDE_DIR)" EXTRA_CFLAGS="$(EXTRA_CFLAGS)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" EXTRA_LDFLAGS="$(EXTRA_LDFLAGS)" all
 
 paffy: consolidated
-	$(MAKE) -C $(PAFFY_DIR) CC="$(CC)" CXX="$(CXX)" ISA="$(ISA)" EXTRA_CFLAGS="$(EXTRA_CFLAGS)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" EXTRA_LDFLAGS="$(EXTRA_LDFLAGS)" all
+	$(MAKE) -C $(PAFFY_DIR) CC="$(CC)" CXX="$(CXX)" AR="$(AR)" ISA="$(ISA)" EXTRA_CFLAGS="$(EXTRA_CFLAGS)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" EXTRA_LDFLAGS="$(EXTRA_LDFLAGS)" all
 	mkdir -p bin
 	cp -f $(PAFFY_DIR)/rabbit-paffy bin/rabbit-paffy
 	cp -f $(PAFFY_DIR)/rabbit-faffy bin/rabbit-faffy
 
 chal: deps consolidated
-	$(MAKE) -C $(CHAL_DIR) CC="$(CC)" CXX="$(CXX)" ISA="$(ISA)" all
+	$(MAKE) -C $(CHAL_DIR) CC="$(CC)" CXX="$(CXX)" AR="$(AR)" ISA="$(ISA)" EXTRA_CFLAGS="$(EXTRA_CFLAGS)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" EXTRA_LDFLAGS="$(EXTRA_LDFLAGS)" all
 	mkdir -p bin
 	for b in $(CHAL_BINS); do cp -f $(CHAL_DIR)/$$b bin/$$b; done
 	ln -sfn rabbit-hal2maf bin/chal2maf
 
 engine: deps lastz red consolidated paffy chal
-	$(MAKE) -C $(ENGINE_DIR) CXX="$(CXX)" ISA="$(ISA)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" EXTRA_LDFLAGS="$(EXTRA_LDFLAGS)" all
+	$(MAKE) -C $(ENGINE_DIR) CXX="$(CXX)" AR="$(AR)" ISA="$(ISA)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" EXTRA_LDFLAGS="$(EXTRA_LDFLAGS)" all
 	mkdir -p bin
 	cp -f $(ENGINE_DIR)/rabbit-cactus bin/rabbit-cactus
 
 mpi: dropin
-	$(MAKE) -C $(ENGINE_DIR) CXX="$(CXX)" MPICXX="$(MPICXX)" ISA="$(ISA)" mpi
+	$(MAKE) -C $(ENGINE_DIR) CXX="$(CXX)" MPICXX="$(MPICXX)" AR="$(AR)" ISA="$(ISA)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" EXTRA_LDFLAGS="$(EXTRA_LDFLAGS)" mpi
 	mkdir -p bin
 	cp -f $(ENGINE_DIR)/rabbit-cactus-mpi bin/rabbit-cactus-mpi
 	cp -f $(ENGINE_DIR)/rabbit-cactus-hal2maf-mpi bin/rabbit-cactus-hal2maf-mpi

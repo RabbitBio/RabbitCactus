@@ -822,10 +822,15 @@ int main(int argc, char *argv[]) {
         // Top-down this constructs the reference sequence
         tPhase = stCaf_now();
         for(int64_t i=0; i<stList_length(flowerLayers); i++) {
+            double tLay = stCaf_now();
             stList *flowerLayer = stList_get(flowerLayers, i);
             st_logInfo("In the %" PRIi64 " layer there are %" PRIi64 " flowers in the flowers hierarchy\n", i,
                        stList_length(flowerLayer));
             cactus_make_reference(flowerLayer, referenceEventString, cactusDisk, params);
+            if (getenv("RC_REF_TIMING") != NULL) {
+                fprintf(stderr, "[M::rc_ref_layer] layer=%" PRIi64 " flowers=%" PRIi64 " wall_s=%.3f\n",
+                        i, stList_length(flowerLayer), stCaf_now() - tLay);
+            }
         }
         rcRefMakeWall = stCaf_now() - tPhase;
         st_logInfo("Ran cactus make reference (%.3fs), %" PRIi64 " seconds have elapsed\n", rcRefMakeWall, time(NULL) - startTime);

@@ -15,6 +15,7 @@
 #define FLOWER_ALIGNER_H_
 
 #include "pairwiseAligner.h"
+#include "endAligner.h"
 
 /*
  * Constructs an alignment for the flower by constructing an alignment for each end
@@ -44,6 +45,16 @@ stSortedSet *getEndsToAlignForBar(Flower *flower, int64_t maxSequenceLength);
  * (ownership of precomputedEndAlignments is transferred to and destroyed by this call).
  */
 stSortedSet *makeFlowerAlignmentWithPrecomputed(StateMachine *sM, Flower *flower, stHash *precomputedEndAlignments,
+        int64_t spanningTrees, int64_t maxSequenceLength, bool useProgressiveMerging, float gapGamma,
+        PairwiseAlignmentParameters *pairwiseAlignmentBandingParameters, bool pruneOutStubAlignments);
+
+/*
+ * Phase 2 Flat Zero-RB-Tree Flower Alignment: consumes precomputed (preEnds[0..nPre-1] -> preAlns[0..nPre-1])
+ * RcFlatEndAln alignments (transferring ownership and freeing them), returning a single sorted RcFlatEndAln
+ * (or NULL if empty) with 100% Mode 1A bit-exact equivalence to makeFlowerAlignmentWithPrecomputed.
+ */
+RcFlatEndAln *makeFlowerAlignmentFlat(StateMachine *sM, Flower *flower,
+        End *const *preEnds, RcFlatEndAln **preAlns, int64_t nPre, bool preComplete,
         int64_t spanningTrees, int64_t maxSequenceLength, bool useProgressiveMerging, float gapGamma,
         PairwiseAlignmentParameters *pairwiseAlignmentBandingParameters, bool pruneOutStubAlignments);
 

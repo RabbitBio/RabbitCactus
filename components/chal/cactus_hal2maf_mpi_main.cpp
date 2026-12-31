@@ -21,6 +21,9 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 using namespace chal;
 using namespace rc_engine;
@@ -162,6 +165,7 @@ static void writeOrderedOnComm(MPI_Comm comm,
     }
     MPI_File_sync(fh);
     MPI_File_close(&fh);
+    MPI_Barrier(comm);
 }
 
 struct ChromGroup {
@@ -269,10 +273,22 @@ int main(int argc, char **argv) {
             return 1;
         }
 
-        const int nodeCores = (maxCores > 0)
-            ? maxCores
-            : std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
-        const int threadsPerRank = std::max(1, nodeCores / std::max(1, mpi.node_local_size()));
+        int affinCores = 0;
+#ifdef __linux__
+        {
+            cpu_set_t cs;
+            CPU_ZERO(&cs);
+            if (::sched_getaffinity(0, sizeof(cs), &cs) == 0) {
+                affinCores = CPU_COUNT(&cs);
+            }
+        }
+#endif
+        int threadsPerRank = (maxCores > 0)
+            ? std::max(1, maxCores / std::max(1, mpi.world_size()))
+            : std::max(1, static_cast<int>(std::thread::hardware_concurrency()) / std::max(1, mpi.node_local_size()));
+        if (affinCores > 0 && threadsPerRank > affinCores) {
+            threadsPerRank = affinCores;
+        }
 
         /* Phase 2.1: Rank 0 reads `manifest.toc.zst` ONCE and MPI_Bcasts compressed metadata to all W ranks!
          * Eliminates 10,000,000 Lustre open() calls on 1,000-node B10K sharded archives! */

@@ -1599,8 +1599,11 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
     const size_t nAnc  = plan.subproblemsPostOrder.size();
     const bool wantMonolithicHal = !opts.noMonolithicHal && !opts.outputHalPath.empty() &&
                                    (opts.shardSubtreesDir.empty() || opts.outputHalPath != opts.shardSubtreesDir);
-    if (!opts.shardSubtreesDir.empty()) {
-        fs::create_directories(opts.shardSubtreesDir);
+    const fs::path monoShardDir  = !opts.shardSubtreesDir.empty()
+                                       ? fs::path(opts.shardSubtreesDir)
+                                       : (stageRoot / "mono_shards");
+    if (!opts.shardSubtreesDir.empty() || wantMonolithicHal) {
+        fs::create_directories(monoShardDir);
     }
 
     /* Static consumer reference counts across all progressive subproblems for exact sequence & shm/cache GC */
@@ -3442,25 +3445,43 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                     auto &st = ancStates[ai];
                     const uint64_t refBytes = earlyRefPublished ? earlyRefBytes : fs::file_size(st.refFaPath);
 
-                    if (!opts.shardSubtreesDir.empty()) {
-                        chal::ChalAlignment shardAln;
-                        chal::appendCactusSubtree(shardAln,
-                                                  st.c2hPath.string(),
-                                                  st.c2hFaPath.string(),
-                                                  st.halNwPath.string(),
-                                                  sp.outgroups,
-                                                  std::max(1, slot.numThreads));
-                        if (sp.eventName == plan.rootEvent) {
-                            shardAln.metaData["CACTUS_COMMIT"] = "94b1d5b6";
-                            shardAln.metaData["CACTUS_CONFIG"] = base64Encode(serializeXml(*config.root));
+                    if (!opts.shardSubtreesDir.empty() || wantMonolithicHal) {
+                        bool busyElsewhere = false;
+                        {
+                            std::lock_guard<std::mutex> lk(dagMtx);
+                            busyElsewhere = !isAlignDrainedLocked() || (inFlightConsCount > 0);
                         }
-                        fs::path shardOut = fs::path(opts.shardSubtreesDir) / (sp.eventName + ".chal");
-                        shardAln.save(shardOut.string(), false, std::max(1, slot.numThreads), 3);
-                        if (!wantMonolithicHal) {
-                            std::error_code ec;
-                            fs::remove(st.c2hPath, ec);
-                            fs::remove(st.c2hFaPath, ec);
-                            fs::remove(st.halNwPath, ec);
+                        const int shardThreads = busyElsewhere
+                                                     ? std::max(1, std::min(16, slot.numThreads))
+                                                     : std::max(1, totalCores);
+                        const double tSh0 = nowSec();
+                        {
+                            std::lock_guard<std::mutex> ompLk(chainOmpMutex);
+                            chal::ChalAlignment shardAln;
+                            chal::appendCactusSubtree(shardAln,
+                                                      st.c2hPath.string(),
+                                                      st.c2hFaPath.string(),
+                                                      st.halNwPath.string(),
+                                                      sp.outgroups,
+                                                      shardThreads);
+                            {
+                                /* Immediately free ~9 GiB raw .c2h + .c2h.fa before ZSTD-3 shard save! */
+                                std::error_code ec;
+                                fs::remove(st.c2hPath, ec);
+                                fs::remove(st.c2hFaPath, ec);
+                                fs::remove(st.halNwPath, ec);
+                            }
+                            if (sp.eventName == plan.rootEvent) {
+                                shardAln.metaData["CACTUS_COMMIT"] = "94b1d5b6";
+                                shardAln.metaData["CACTUS_CONFIG"] = base64Encode(serializeXml(*config.root));
+                            }
+                            fs::path shardOut = monoShardDir / (sp.eventName + ".chal");
+                            shardAln.save(shardOut.string(), false, shardThreads, 3);
+                        }
+                        if (consTimingOn) {
+                            std::lock_guard<std::mutex> lk(logMutex);
+                            logProgress("[export] pipelined shard " + sp.eventName + " (" +
+                                        std::to_string(shardThreads) + "T) in " + std::to_string(nowSec() - tSh0) + "s");
                         }
                     }
 
@@ -3731,10 +3752,10 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
     stats.reclaimedSeqEvents     = reclaimedSeqEventsAtomic.load(std::memory_order_relaxed);
     stats.alignAndConsSeconds    = nowSec() - tDag0;
 
-    /* 4. Clade-shard manifest + optional single-pass in-memory CHAL0001 assembly + validation! */
+    /* 4. Clade-shard manifest + Zero-Re-Parse Parallel Monolithic CHAL0001 Assembly + Validation! */
     const double tHal0 = nowSec();
-    if (!opts.shardSubtreesDir.empty()) {
-        fs::path mfPath = fs::path(opts.shardSubtreesDir) / "manifest.json";
+    const fs::path mfPath = monoShardDir / "manifest.json";
+    if (!opts.shardSubtreesDir.empty() || wantMonolithicHal) {
         std::ostringstream mjs;
         mjs << "{\n  \"root\": \"" << plan.rootEvent << "\",\n"
             << "  \"tree\": \"" << plan.origTree.toNewick() << "\",\n"
@@ -3747,8 +3768,10 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
         mjs << "  ]\n}\n";
         std::string ms = mjs.str();
         writeBytesToFile(mfPath.string(), ms.data(), ms.size());
-        /* Phase 2.1: Build unified compressed binary `manifest.toc.zst` in parallel! */
-        chal::ChalAlignment::buildShardedManifestToc(mfPath.string(), totalCores, 3);
+        if (!opts.shardSubtreesDir.empty()) {
+            /* Phase 2.1: Build unified compressed binary `manifest.toc.zst` in parallel! */
+            chal::ChalAlignment::buildShardedManifestToc(mfPath.string(), totalCores, 3);
+        }
     }
 
     if (wantMonolithicHal) {
@@ -3757,30 +3780,119 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
             fs::create_directories(outHal.parent_path());
         }
 
-        chal::ChalAlignment finalAln;
-        for (size_t poIdx : plan.bfsOrderIndices) {
-            const auto &sp = plan.subproblemsPostOrder[poIdx];
-            const auto &st = ancStates[poIdx];
-            const double tA = nowSec();
-            chal::appendCactusSubtree(finalAln,
-                                      st.c2hPath.string(),
-                                      st.c2hFaPath.string(),
-                                      st.halNwPath.string(),
-                                      sp.outgroups,
-                                      totalCores);
-            if (consTimingOn) {
-                logProgress("[export] appendCactusSubtree " + sp.eventName + " " + std::to_string(nowSec() - tA) + "s");
-            }
-            /* Free c2h disk/shm space immediately after importing into finalAln */
-            fs::remove(st.c2hPath);
-            fs::remove(st.c2hFaPath);
+        const double tAsm0 = nowSec();
+        chal::ChalAlignment aln = chal::ChalAlignment::open(mfPath.string(), /*loadAll=*/false, totalCores);
+        const size_t nGen = aln.genomes.size();
+
+        std::vector<chal::BlobLoc> srcDna(nGen), srcTop(nGen), srcBot(nGen);
+        std::vector<bool> wasCrossLink(nGen, false);
+        for (size_t gi = 0; gi < nGen; ++gi) {
+            srcDna[gi]       = aln.genomes[gi].dnaBlob;
+            srcTop[gi]       = aln.genomes[gi].topBlob;
+            srcBot[gi]       = aln.genomes[gi].botBlob;
+            wasCrossLink[gi] = aln.genomes[gi].needsParseCrossLink;
         }
 
-        finalAln.metaData["CACTUS_COMMIT"] = "94b1d5b6";
-        finalAln.metaData["CACTUS_CONFIG"] = base64Encode(serializeXml(*config.root));
-        const double tS = nowSec();
-        finalAln.save(opts.outputHalPath, /*updateInPlace=*/false, totalCores, /*zstdLevel=*/3);
-        if (consTimingOn) logProgress("[export] save " + std::to_string(nowSec() - tS) + "s");
+        std::vector<std::vector<uint8_t>> myTopComp(nGen), myBotComp(nGen);
+        std::vector<uint64_t> rawSz(nGen * 3u, 0u), compSz(nGen * 3u, 0u);
+        for (size_t gi = 0; gi < nGen; ++gi) {
+            rawSz[gi * 3u + 0u]  = srcDna[gi].rawSize;
+            compSz[gi * 3u + 0u] = srcDna[gi].compSize;
+            if (wasCrossLink[gi]) {
+                uint64_t tRaw = 0, bRaw = 0;
+                aln.buildCompressedTopAndBotBlobs(static_cast<int32_t>(gi), totalCores, 3,
+                                                  myTopComp[gi], tRaw, myBotComp[gi], bRaw);
+                rawSz[gi * 3u + 1u]  = tRaw;
+                compSz[gi * 3u + 1u] = myTopComp[gi].size();
+                rawSz[gi * 3u + 2u]  = bRaw;
+                compSz[gi * 3u + 2u] = myBotComp[gi].size();
+            } else {
+                rawSz[gi * 3u + 1u]  = srcTop[gi].rawSize;
+                compSz[gi * 3u + 1u] = srcTop[gi].compSize;
+                rawSz[gi * 3u + 2u]  = srcBot[gi].rawSize;
+                compSz[gi * 3u + 2u] = srcBot[gi].compSize;
+            }
+        }
+
+        uint64_t cursor = 64ULL;
+        for (size_t gi = 0; gi < nGen; ++gi) {
+            auto assignLoc = [&](uint64_t rsz, uint64_t csz) -> chal::BlobLoc {
+                chal::BlobLoc loc{};
+                if (rsz > 0u) {
+                    loc.offset   = cursor;
+                    loc.compSize = csz;
+                    loc.rawSize  = rsz;
+                    cursor += csz;
+                }
+                return loc;
+            };
+            aln.genomes[gi].dnaBlob = assignLoc(rawSz[gi * 3u + 0u], compSz[gi * 3u + 0u]);
+            aln.genomes[gi].topBlob = assignLoc(rawSz[gi * 3u + 1u], compSz[gi * 3u + 1u]);
+            aln.genomes[gi].botBlob = assignLoc(rawSz[gi * 3u + 2u], compSz[gi * 3u + 2u]);
+        }
+        const uint64_t tocOffset = cursor;
+
+        fs::path outHalTmp = outHal;
+        outHalTmp += ".tmp." + std::to_string(static_cast<unsigned long>(::getpid()));
+        int dstFd = ::open(outHalTmp.string().c_str(), O_RDWR | O_CREAT | O_TRUNC, 0664);
+        if (dstFd < 0) {
+            throw std::runtime_error("Unable to create " + outHalTmp.string() + ": " + std::strerror(errno));
+        }
+        if (::ftruncate(dstFd, static_cast<off_t>(tocOffset)) != 0) {
+            ::close(dstFd);
+            throw std::runtime_error("ftruncate failed on " + outHalTmp.string() + ": " + std::strerror(errno));
+        }
+
+        std::string ioErr;
+        const int copyT = std::max(1, std::min<int>(totalCores, static_cast<int>(nGen)));
+        #pragma omp parallel for num_threads(copyT) schedule(dynamic, 1) if(copyT > 1)
+        for (size_t gi = 0; gi < nGen; ++gi) {
+            try {
+                const auto &g = aln.genomes[gi];
+                if (g.dnaBlob.rawSize > 0u) {
+                    chal::ChalAlignment::copyBlobRangeToFd(g.dnaShardPath, srcDna[gi], dstFd, g.dnaBlob.offset);
+                }
+                if (g.topBlob.rawSize > 0u) {
+                    if (wasCrossLink[gi]) {
+                        chal::ChalAlignment::writeBufferToFd(dstFd, myTopComp[gi].data(), myTopComp[gi].size(), g.topBlob.offset);
+                        std::vector<uint8_t>().swap(myTopComp[gi]);
+                    } else {
+                        chal::ChalAlignment::copyBlobRangeToFd(g.topShardPath, srcTop[gi], dstFd, g.topBlob.offset);
+                    }
+                }
+                if (g.botBlob.rawSize > 0u) {
+                    if (wasCrossLink[gi]) {
+                        chal::ChalAlignment::writeBufferToFd(dstFd, myBotComp[gi].data(), myBotComp[gi].size(), g.botBlob.offset);
+                        std::vector<uint8_t>().swap(myBotComp[gi]);
+                    } else {
+                        chal::ChalAlignment::copyBlobRangeToFd(g.botShardPath, srcBot[gi], dstFd, g.botBlob.offset);
+                    }
+                }
+            } catch (const std::exception &e) {
+                #pragma omp critical
+                {
+                    if (ioErr.empty()) ioErr = e.what();
+                }
+            }
+        }
+        if (!ioErr.empty()) {
+            ::close(dstFd);
+            throw std::runtime_error(ioErr);
+        }
+        if (::close(dstFd) != 0) {
+            throw std::runtime_error("close failed on " + outHalTmp.string());
+        }
+
+        aln.metaData["CACTUS_COMMIT"] = "94b1d5b6";
+        aln.metaData["CACTUS_CONFIG"] = base64Encode(serializeXml(*config.root));
+        aln.writeMonolithicTocAndHeader(outHalTmp.string(), tocOffset, totalCores, 3);
+        fs::rename(outHalTmp, outHal);
+
+        if (opts.shardSubtreesDir.empty()) {
+            std::error_code ec;
+            fs::remove_all(monoShardDir, ec);
+        }
+        if (consTimingOn) logProgress("[export] zero-reparse monolithic assembly " + std::to_string(nowSec() - tAsm0) + "s");
     }
 
     if (opts.validateHal) {

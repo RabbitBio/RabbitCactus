@@ -4,6 +4,8 @@
 #include <cassert>
 #include <charconv>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -20,6 +22,7 @@ std::string formatPythonFloat(double v) {
     if (std::isinf(v)) return v < 0 ? "-inf" : "inf";
     if (v == 0.0) return "0.0";
     char buf[64];
+#if defined(__cpp_lib_to_chars) && (__cpp_lib_to_chars >= 201611L) && (!defined(__GLIBCXX__) || (defined(_GLIBCXX_RELEASE) && _GLIBCXX_RELEASE >= 11))
     auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
     if (ec != std::errc()) {
         std::ostringstream oss;
@@ -27,6 +30,45 @@ std::string formatPythonFloat(double v) {
         return oss.str();
     }
     std::string s(buf, static_cast<size_t>(ptr - buf));
+#else
+    /* Portable shortest-round-trip float formatter (matches C++17 std::to_chars / Python repr(float))
+     * for older libstdc++ (< 11, e.g. Kylin V10 GCC 10.3.1 headers with BiSheng Clang 19). */
+    std::string s;
+    const double av = std::fabs(v);
+    if (av >= 1e-4 && av < 1e16 && std::floor(av) == av) {
+        std::snprintf(buf, sizeof(buf), "%.0f", v);
+        if (std::strtod(buf, nullptr) == v) {
+            s = buf;
+        }
+    }
+    if (s.empty()) {
+        for (int prec = 1; prec <= 17; ++prec) {
+            int n = std::snprintf(buf, sizeof(buf), "%.*g", prec, v);
+            if (n > 0 && static_cast<size_t>(n) < sizeof(buf) && std::strtod(buf, nullptr) == v) {
+                s.assign(buf, static_cast<size_t>(n));
+                break;
+            }
+        }
+        if (s.empty()) {
+            std::snprintf(buf, sizeof(buf), "%.17g", v);
+            s = buf;
+        }
+        /* Match std::to_chars fixed-point range [1e-4, 1e16) if %.*g chose scientific notation */
+        if (av >= 1e-4 && av < 1e16 && s.find('e') != std::string::npos) {
+            for (int fprec = 0; fprec <= 20; ++fprec) {
+                int n = std::snprintf(buf, sizeof(buf), "%.*f", fprec, v);
+                if (n > 0 && static_cast<size_t>(n) < sizeof(buf) && std::strtod(buf, nullptr) == v) {
+                    s.assign(buf, static_cast<size_t>(n));
+                    if (s.find('.') != std::string::npos) {
+                        while (!s.empty() && s.back() == '0') s.pop_back();
+                        if (!s.empty() && s.back() == '.') s.push_back('0');
+                    }
+                    break;
+                }
+            }
+        }
+    }
+#endif
     if (s.find('.') == std::string::npos && s.find('e') == std::string::npos && s.find('E') == std::string::npos) {
         s += ".0";
     }

@@ -19,16 +19,30 @@ ifeq ($(origin CC),default)
   endif
 endif
 
+ARCH ?= $(shell uname -m)
 ISA ?= native
 BASE_INC := -I../../include -Ilz_glue -Ithird_party/libdeflate
 
-NVCC ?= $(shell if [ -x /usr/local/cuda/bin/nvcc ]; then echo /usr/local/cuda/bin/nvcc; elif command -v nvcc >/dev/null 2>&1; then command -v nvcc; fi)
-ifeq ($(ISA),scalar)
+ifeq ($(ARCH),aarch64)
   ENABLE_CUDA ?= 0
-else ifneq ($(NVCC),)
-  ENABLE_CUDA ?= 1
+  USE_OPENMP  ?= 1
 else
-  ENABLE_CUDA ?= 0
+  USE_OPENMP  ?= 0
+  NVCC ?= $(shell if [ -x /usr/local/cuda/bin/nvcc ]; then echo /usr/local/cuda/bin/nvcc; elif command -v nvcc >/dev/null 2>&1; then command -v nvcc; fi)
+  ifeq ($(ISA),scalar)
+    ENABLE_CUDA ?= 0
+  else ifneq ($(NVCC),)
+    ENABLE_CUDA ?= 1
+  else
+    ENABLE_CUDA ?= 0
+  endif
+endif
+
+OMP_CFLAGS  :=
+OMP_LDFLAGS :=
+ifeq ($(USE_OPENMP),1)
+  OMP_CFLAGS  := -fopenmp -DFAST_LASTZ_USE_OPENMP
+  OMP_LDFLAGS := -fopenmp
 endif
 CUDA_ARCH   ?= sm_86
 CUDA_LIBDIR ?= $(patsubst %/bin/nvcc,%/lib64,$(NVCC))
@@ -55,54 +69,99 @@ VERSION_DEFS := \
 	-DREVISION_DATE="\"20260928\"" \
 	-DSUBVERSION_REV="\"\""
 
-ASM_NO_VPCLMUL  := $(shell printf 'void f(void){__asm__("vpclmulqdq $$0,%%zmm0,%%zmm0,%%zmm0");}\n' | $(CC) -mavx512vl -mvpclmulqdq -x c -c - -o /dev/null 2>/dev/null || echo -DLIBDEFLATE_ASSEMBLER_DOES_NOT_SUPPORT_VPCLMULQDQ)
-ASM_NO_AVX512VN := $(shell printf 'void f(void){__asm__("vpdpbusd %%zmm0,%%zmm0,%%zmm0");}\n' | $(CC) -mavx512vnni -x c -c - -o /dev/null 2>/dev/null || echo -DLIBDEFLATE_ASSEMBLER_DOES_NOT_SUPPORT_AVX512VNNI)
-ASM_NO_AVXVNNI  := $(shell printf 'void f(void){__asm__("{vex} vpdpbusd %%ymm0,%%ymm0,%%ymm0");}\n' | $(CC) -mavxvnni -x c -c - -o /dev/null 2>/dev/null || echo -DLIBDEFLATE_ASSEMBLER_DOES_NOT_SUPPORT_AVX_VNNI)
-ASM_COMPAT_DEFS := $(ASM_NO_VPCLMUL) $(ASM_NO_AVX512VN) $(ASM_NO_AVXVNNI)
+ifeq ($(ARCH),aarch64)
+  ASM_COMPAT_DEFS :=
+else
+  ASM_NO_VPCLMUL  := $(shell printf 'void f(void){__asm__("vpclmulqdq $$0,%%zmm0,%%zmm0,%%zmm0");}\n' | $(CC) -mavx512vl -mvpclmulqdq -x c -c - -o /dev/null 2>/dev/null || echo -DLIBDEFLATE_ASSEMBLER_DOES_NOT_SUPPORT_VPCLMULQDQ)
+  ASM_NO_AVX512VN := $(shell printf 'void f(void){__asm__("vpdpbusd %%zmm0,%%zmm0,%%zmm0");}\n' | $(CC) -mavx512vnni -x c -c - -o /dev/null 2>/dev/null || echo -DLIBDEFLATE_ASSEMBLER_DOES_NOT_SUPPORT_AVX512VNNI)
+  ASM_NO_AVXVNNI  := $(shell printf 'void f(void){__asm__("{vex} vpdpbusd %%ymm0,%%ymm0,%%ymm0");}\n' | $(CC) -mavxvnni -x c -c - -o /dev/null 2>/dev/null || echo -DLIBDEFLATE_ASSEMBLER_DOES_NOT_SUPPORT_AVX_VNNI)
+  ASM_COMPAT_DEFS := $(ASM_NO_VPCLMUL) $(ASM_NO_AVX512VN) $(ASM_NO_AVXVNNI)
+endif
 
 BASE_DEFS := -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -Dscore_type=I $(VERSION_DEFS) $(CUDA_DEFS) $(ASM_COMPAT_DEFS) $(BASE_INC)
 WARN_BASE := -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare -Wno-unused-but-set-variable
 
-ifeq ($(ISA),avx2)
-  ifneq ($(findstring icx,$(CC)),)
-    OPT_CFLAGS  := -O3 -fPIC -mavx2 -mbmi2 -mlzcnt -mpopcnt -mfma -mno-avx512f -fp-model=precise $(WARN_BASE) -Wno-deprecated-non-prototype
-    OPT_LDFLAGS := -O3 -fp-model=precise
-  else ifneq ($(findstring clang,$(CC)),)
-    OPT_CFLAGS  := -O3 -fPIC -mavx2 -mbmi2 -mlzcnt -mpopcnt -mfma -mno-avx512f $(WARN_BASE) -Wno-deprecated-non-prototype
-    OPT_LDFLAGS := -O3 -mavx2 -mbmi2 -mlzcnt -mpopcnt -mfma -mno-avx512f
+ifeq ($(ARCH),aarch64)
+  HIP12_SME_OK   := $(shell $(CC) -mcpu=hip12+sme+sme-i16i64+sme-f64f64 -x c -c /dev/null -o /dev/null 2>/dev/null && echo 1)
+  HIP12_NOSME_OK := $(shell $(CC) -mcpu=hip12 -x c -c /dev/null -o /dev/null 2>/dev/null && echo 1)
+  ifeq ($(HIP12_SME_OK),1)
+    ARMV9_SME_FLAGS := -mcpu=hip12+sme+sme-i16i64+sme-f64f64
+  else ifeq ($(HIP12_NOSME_OK),1)
+    ARMV9_SME_FLAGS := -march=armv9-a+sve2+sve2-bitperm+i8mm+bf16+sme+sme-i16i64+sme-f64f64 -mtune=hip12
   else
-    OPT_CFLAGS  := -O3 -fPIC -mavx2 -mbmi2 -mlzcnt -mpopcnt -mfma -mno-avx512f -flto=auto -ffat-lto-objects $(WARN_BASE)
-    OPT_LDFLAGS := -O3 -mavx2 -mbmi2 -mlzcnt -mpopcnt -mfma -mno-avx512f -flto=auto
+    ARMV9_SME_FLAGS := -march=armv9-a+sve2+sve2-bitperm+i8mm+bf16+sme+sme-i16i64+sme-f64f64
   endif
-else ifeq ($(ISA),scalar)
-  ifneq ($(findstring icx,$(CC)),)
-    OPT_CFLAGS  := -O3 -fPIC -mno-avx2 -mno-sse4.1 -fp-model=precise $(WARN_BASE) -Wno-deprecated-non-prototype
-    OPT_LDFLAGS := -O3 -fp-model=precise
-  else ifneq ($(findstring clang,$(CC)),)
-    OPT_CFLAGS  := -O3 -fPIC -mno-avx2 -mno-sse4.1 $(WARN_BASE) -Wno-deprecated-non-prototype
-    OPT_LDFLAGS := -O3 -mno-avx2 -mno-sse4.1
+  ifeq ($(HIP12_NOSME_OK),1)
+    ARMV9_NOSME_FLAGS := -mcpu=hip12
   else
-    OPT_CFLAGS  := -O3 -fPIC -mno-avx2 -mno-sse4.1 -flto=auto -ffat-lto-objects $(WARN_BASE)
-    OPT_LDFLAGS := -O3 -mno-avx2 -mno-sse4.1 -flto=auto
+    ARMV9_NOSME_FLAGS := -march=armv9-a+sve2+sve2-bitperm+i8mm+bf16
   endif
+  ARMV8_FLAGS       := -march=armv8.2-a+dotprod
+
+  ifeq ($(ISA),armv9)
+    ARM_ARCH_FLAGS := $(ARMV9_SME_FLAGS)
+  else ifeq ($(ISA),armv9-nosme)
+    ARM_ARCH_FLAGS := $(ARMV9_NOSME_FLAGS)
+  else ifeq ($(ISA),armv8)
+    ARM_ARCH_FLAGS := $(ARMV8_FLAGS)
+  else ifeq ($(ISA),scalar)
+    ARM_ARCH_FLAGS := -march=armv8-a
+  else
+    ARM_ARCH_FLAGS := -mcpu=native
+  endif
+
+  ifneq ($(findstring clang,$(CC)),)
+    CLANG_RT_BUILTINS := $(wildcard $(shell $(CC) --print-libgcc-file-name --rtlib=compiler-rt 2>/dev/null))
+    OPT_CFLAGS  := -O3 -fPIC $(ARM_ARCH_FLAGS) $(WARN_BASE) -Wno-deprecated-non-prototype
+    OPT_LDFLAGS := -O3 $(ARM_ARCH_FLAGS) $(CLANG_RT_BUILTINS)
+  else
+    OPT_CFLAGS  := -O3 -fPIC $(ARM_ARCH_FLAGS) $(WARN_BASE)
+    OPT_LDFLAGS := -O3 $(ARM_ARCH_FLAGS)
+  endif
+  LDEF_CPU_SRC := third_party/libdeflate/lib/arm/cpu_features.c
 else
-  ifneq ($(findstring icx,$(CC)),)
-    OPT_CFLAGS  := -O3 -fPIC -xHost -fp-model=precise -qopt-zmm-usage=high $(WARN_BASE) -Wno-deprecated-non-prototype
-    OPT_LDFLAGS := -O3 -fp-model=precise
-  else ifneq ($(findstring clang,$(CC)),)
-    OPT_CFLAGS  := -O3 -fPIC -march=native -mtune=native $(WARN_BASE) -Wno-deprecated-non-prototype
-    OPT_LDFLAGS := -O3 -march=native
+  ifeq ($(ISA),avx2)
+    ifneq ($(findstring icx,$(CC)),)
+      OPT_CFLAGS  := -O3 -fPIC -mavx2 -mbmi2 -mlzcnt -mpopcnt -mfma -mno-avx512f -fp-model=precise $(WARN_BASE) -Wno-deprecated-non-prototype
+      OPT_LDFLAGS := -O3 -fp-model=precise
+    else ifneq ($(findstring clang,$(CC)),)
+      OPT_CFLAGS  := -O3 -fPIC -mavx2 -mbmi2 -mlzcnt -mpopcnt -mfma -mno-avx512f $(WARN_BASE) -Wno-deprecated-non-prototype
+      OPT_LDFLAGS := -O3 -mavx2 -mbmi2 -mlzcnt -mpopcnt -mfma -mno-avx512f
+    else
+      OPT_CFLAGS  := -O3 -fPIC -mavx2 -mbmi2 -mlzcnt -mpopcnt -mfma -mno-avx512f -flto=auto -ffat-lto-objects $(WARN_BASE)
+      OPT_LDFLAGS := -O3 -mavx2 -mbmi2 -mlzcnt -mpopcnt -mfma -mno-avx512f -flto=auto
+    endif
+  else ifeq ($(ISA),scalar)
+    ifneq ($(findstring icx,$(CC)),)
+      OPT_CFLAGS  := -O3 -fPIC -mno-avx2 -mno-sse4.1 -fp-model=precise $(WARN_BASE) -Wno-deprecated-non-prototype
+      OPT_LDFLAGS := -O3 -fp-model=precise
+    else ifneq ($(findstring clang,$(CC)),)
+      OPT_CFLAGS  := -O3 -fPIC -mno-avx2 -mno-sse4.1 $(WARN_BASE) -Wno-deprecated-non-prototype
+      OPT_LDFLAGS := -O3 -mno-avx2 -mno-sse4.1
+    else
+      OPT_CFLAGS  := -O3 -fPIC -mno-avx2 -mno-sse4.1 -flto=auto -ffat-lto-objects $(WARN_BASE)
+      OPT_LDFLAGS := -O3 -mno-avx2 -mno-sse4.1 -flto=auto
+    endif
   else
-    ZMM_PREF := $(shell grep -q avx512f /proc/cpuinfo 2>/dev/null && $(CC) -mprefer-vector-width=512 -Werror -x c -c /dev/null -o /dev/null 2>/dev/null && echo -mprefer-vector-width=512)
-    OPT_CFLAGS  := -O3 -fPIC -march=native -mtune=native $(ZMM_PREF) -flto=auto -ffat-lto-objects $(WARN_BASE)
-    OPT_LDFLAGS := -O3 -march=native $(ZMM_PREF) -flto=auto
+    ifneq ($(findstring icx,$(CC)),)
+      OPT_CFLAGS  := -O3 -fPIC -xHost -fp-model=precise -qopt-zmm-usage=high $(WARN_BASE) -Wno-deprecated-non-prototype
+      OPT_LDFLAGS := -O3 -fp-model=precise
+    else ifneq ($(findstring clang,$(CC)),)
+      OPT_CFLAGS  := -O3 -fPIC -march=native -mtune=native $(WARN_BASE) -Wno-deprecated-non-prototype
+      OPT_LDFLAGS := -O3 -march=native
+    else
+      ZMM_PREF := $(shell grep -q avx512f /proc/cpuinfo 2>/dev/null && $(CC) -mprefer-vector-width=512 -Werror -x c -c /dev/null -o /dev/null 2>/dev/null && echo -mprefer-vector-width=512)
+      OPT_CFLAGS  := -O3 -fPIC -march=native -mtune=native $(ZMM_PREF) -flto=auto -ffat-lto-objects $(WARN_BASE)
+      OPT_LDFLAGS := -O3 -march=native $(ZMM_PREF) -flto=auto
+    endif
   endif
+  LDEF_CPU_SRC := third_party/libdeflate/lib/x86/cpu_features.c
 endif
 
 EXTRA_CFLAGS  ?=
 EXTRA_LDFLAGS ?=
-CFLAGS  ?= $(OPT_CFLAGS) $(BASE_DEFS) $(EXTRA_CFLAGS)
-LDFLAGS ?= $(OPT_LDFLAGS) $(EXTRA_LDFLAGS) $(CUDA_LDFLAGS) -lm -lpthread
+CFLAGS  ?= $(OPT_CFLAGS) $(OMP_CFLAGS) $(BASE_DEFS) $(EXTRA_CFLAGS)
+LDFLAGS ?= $(OPT_LDFLAGS) $(OMP_LDFLAGS) $(EXTRA_LDFLAGS) $(CUDA_LDFLAGS) -lm -lpthread
 
 GLUE_CORE_SRCS = \
 	lz_glue/gapped_extend.c \
@@ -145,7 +204,7 @@ LDEF_SRCS = \
 	third_party/libdeflate/lib/crc32.c \
 	third_party/libdeflate/lib/adler32.c \
 	third_party/libdeflate/lib/utils.c \
-	third_party/libdeflate/lib/x86/cpu_features.c
+	$(LDEF_CPU_SRC)
 
 GLUE_CORE_OBJS     = $(GLUE_CORE_SRCS:.c=.o)
 GLUE_CLI_OBJS      = $(GLUE_CLI_SRCS:.c=.o)
@@ -162,7 +221,7 @@ all: librc_lastz.a rabbitlastz rabbitlastz-fill dropin bench_1core
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
-fast_cli_bridge.o: fast_cli_bridge.c p2_tiled_search.h p2_cuda_hybrid.h rc_cuda_lastz.h
+fast_cli_bridge.o: fast_cli_bridge.c fast_cli_bridge.h arm_sve2_engine.h p2_tiled_search.h p2_cuda_hybrid.h rc_cuda_lastz.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 rc_cuda_lastz.o: rc_cuda_lastz.cu rc_cuda_lastz.h
@@ -176,10 +235,10 @@ librc_lastz.a: rc_lastz_lib.o fast_cli_bridge.o $(CUDA_OBJS) $(GLUE_CLI_LIB_OBJS
 	$(AR) rcs $@ $^
 
 bench_1core: bench_1core.o $(CORE_OBJS)
-	$(CC) $^ -o $@ $(OPT_LDFLAGS) $(EXTRA_LDFLAGS) -lm -lpthread
+	$(CC) $^ -o $@ $(OPT_LDFLAGS) $(OMP_LDFLAGS) $(EXTRA_LDFLAGS) -lm -lpthread
 
 rabbitlastz-fill: alnfill_fast.o $(CORE_OBJS) $(LDEF_OBJS)
-	$(CC) $^ -o $@ $(OPT_LDFLAGS) $(EXTRA_LDFLAGS) -lm -lpthread
+	$(CC) $^ -o $@ $(OPT_LDFLAGS) $(OMP_LDFLAGS) $(EXTRA_LDFLAGS) -lm -lpthread
 
 rabbitlastz: fast_cli_bridge.o $(CUDA_OBJS) $(GLUE_CLI_OBJS) $(GLUE_CORE_OBJS) $(LDEF_OBJS)
 	$(CC) $^ -o $@ $(LDFLAGS)
@@ -204,7 +263,7 @@ test: rabbitlastz rabbitlastz-fill dropin
 	python3 tests/run_regression.py
 
 clean:
-	rm -f *.o lz_glue/*.o third_party/libdeflate/lib/*.o third_party/libdeflate/lib/x86/*.o \
+	rm -f *.o lz_glue/*.o third_party/libdeflate/lib/*.o third_party/libdeflate/lib/x86/*.o third_party/libdeflate/lib/arm/*.o \
 	      librc_lastz.a bench_1core rabbitlastz rabbitlastz-fill alnfill_fast fast_lastz \
 	      tests/test_p2_inproc_lib \
 	      *.profraw *.profdata *.gcda *.gcno

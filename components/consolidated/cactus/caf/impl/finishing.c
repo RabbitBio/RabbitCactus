@@ -95,7 +95,8 @@ static void setPinchEndsToEnds(stPinchThreadSet *threadSet, Flower *parentFlower
     stPinchThreadSetIt pinchThreadIt = stPinchThreadSet_getIt(threadSet);
     stPinchThread *pinchThread;
     while ((pinchThread = stPinchThreadSetIt_getNext(&pinchThreadIt))) {
-        Cap *cap = flower_getCap(parentFlower, stPinchThread_getName(pinchThread));
+        Cap *cap = stPinchThread_getUserData(pinchThread);
+        cap = (cap != NULL) ? cap_getPositiveOrientation(cap) : flower_getCap(parentFlower, stPinchThread_getName(pinchThread));
         assert(cap != NULL);
         stPinchSegment *pinchSegment = stPinchThread_getFirst(pinchThread);
         setPinchBlockEndsToEndsP(pinchSegment, stPinchSegment_getBlockOrientation(pinchSegment), cap);
