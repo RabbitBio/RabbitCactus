@@ -1,0 +1,61 @@
+========================================================================
+[HPC-RT Multi-Node Whole-Genome Run | p2_4n_2368c_cache]
+Start       : 2026-12-29T16:42:04+08:00 | JobID=2799373
+Nodes (4)   : cn22954 cn22955 cn22956 cn22957 
+Config      : np=64 (4x16), maxCores=2368, consCores=37, memPolicy=preferred
+MAF Config  : maf_np=16 (4x4), mafCores=592
+UCX_TLS     : posix,sysv,self,rc_fo,ud_verbs | UCX_NET_DEVICES=roceroh0:1,roceroh3:1,roceroh4:1,roceroh7:1 | LOCAL_SUBNET=y/auto
+B10K Flags  : maxBarHelpers=63 | shardSubtrees=1 | testResume=0
+========================================================================
+=== [Pre-Flight Node Health Check across 4 nodes] ===
+  [cn22956] MemAvail=466GB | /dev/shm_free=251GB | HugePages=0
+  [cn22957] MemAvail=462GB | /dev/shm_free=251GB | HugePages=0
+  [cn22955] MemAvail=465GB | /dev/shm_free=251GB | HugePages=0
+  [cn22954] MemAvail=465GB | /dev/shm_free=251GB | HugePages=0
+The number of states is: 36
+The number of states is: 38
+The number of states is: 38
+The number of states is: 38
+The number of states is: 32
+The number of states is: 38
+The number of states is: 44
+The number of states is: 38
+The number of states is: 38
+The number of states is: 34
+[M::rc_chal_append] {"root":"Anc6","c2h_bytes":3768334670,"fa_bytes":4978423780,"parse_c2h_s":1.105,"bookmark_fa_s":1.599,"pack_dna_s":1.351,"bottom_s":1.723,"top_children_s":0.380,"root_parse_s":0.000}
+[M::rc_chal_append] {"root":"Anc8","c2h_bytes":4749646170,"fa_bytes":4734851141,"parse_c2h_s":2.641,"bookmark_fa_s":1.751,"pack_dna_s":2.075,"bottom_s":2.597,"top_children_s":1.951,"root_parse_s":0.000}
+[M::rc_chal_append] {"root":"Anc3","c2h_bytes":3847910578,"fa_bytes":4231033575,"parse_c2h_s":1.588,"bookmark_fa_s":1.450,"pack_dna_s":2.459,"bottom_s":1.872,"top_children_s":0.423,"root_parse_s":0.000}
+[M::rc_chal_append] {"root":"Anc7","c2h_bytes":6176921257,"fa_bytes":4867406250,"parse_c2h_s":1.964,"bookmark_fa_s":2.057,"pack_dna_s":1.982,"bottom_s":3.315,"top_children_s":0.702,"root_parse_s":0.000}
+[M::rc_chal_append] {"root":"Anc4","c2h_bytes":6655848627,"fa_bytes":5273340110,"parse_c2h_s":2.373,"bookmark_fa_s":2.442,"pack_dna_s":1.956,"bottom_s":3.913,"top_children_s":0.668,"root_parse_s":0.000}
+[M::rc_chal_append] {"root":"Anc1","c2h_bytes":5462958392,"fa_bytes":4585186595,"parse_c2h_s":3.546,"bookmark_fa_s":1.705,"pack_dna_s":2.368,"bottom_s":2.860,"top_children_s":0.828,"root_parse_s":0.000}
+[M::rc_chal_append] {"root":"Anc5","c2h_bytes":5460956705,"fa_bytes":4419576615,"parse_c2h_s":1.651,"bookmark_fa_s":1.797,"pack_dna_s":1.307,"bottom_s":2.956,"top_children_s":0.741,"root_parse_s":0.000}
+[M::rc_chal_append] {"root":"Anc2","c2h_bytes":5145357450,"fa_bytes":4354202088,"parse_c2h_s":1.145,"bookmark_fa_s":1.736,"pack_dna_s":1.460,"bottom_s":2.793,"top_children_s":0.615,"root_parse_s":0.000}
+[M::rc_chal_append] {"root":"Anc0","c2h_bytes":2816718061,"fa_bytes":2970010978,"parse_c2h_s":0.566,"bookmark_fa_s":0.971,"pack_dna_s":1.171,"bottom_s":1.631,"top_children_s":0.331,"root_parse_s":0.000}
+[rabbit-cactus-mpi] Progressive alignment across 64 MPI ranks (4 nodes) finished in 4064.17s (plan=0.083254s, preprocess=0s, align+cons=4028.48s, hal_export=34.3628s; ancestors=9, chunk_pairs=4250)
+=== [Stage 1 Align-MPI Done in 4077s | Starting Stage 2 hal2maf-mpi (16 ranks across 4 nodes = 592T)] ===
+  ShardSubtrees manifest verified: /home/share/nsls_yinzekun/yzk/hpc_rt_numadup/runs/p2_4n_2368c_cache/outputs/shards/manifest.json (9 shards)
+=== [Post-Run Multi-Node Health, Peak RAM, HBM & /dev/shm Leak Check] ===
+  [cn22954] cg_peak=254.9GB | hbm_leak_pages=0 (0/0) | shm_leaks=0
+  [cn22955] cg_peak=254.9GB | hbm_leak_pages=0 (0/0) | shm_leaks=0
+  [cn22957] cg_peak=244.9GB | hbm_leak_pages=0 (0/0) | shm_leaks=0
+  [cn22956] cg_peak=244.7GB | hbm_leak_pages=0 (0/0) | shm_leaks=0
+label=p2_4n_2368c_cache
+nodes=4 (cn22954,cn22955,cn22956,cn22957)
+job_id=2799373
+ucx_tls=posix,sysv,self,rc_fo,ud_verbs
+np=64
+max_cores=2368
+maf_np=16
+maf_cores=592
+shard_subtrees=1
+test_resume=0
+align_sec=4077
+maf_sec=63
+total_sec=4140
+shm_leaks=0
+hal_bytes=10825339935
+maf_bytes=2706643652
+hal_sha256=04bc9363916ee1c0edf96cd2aca0376ff9e7c45189b2777f436b08dddaa243f4 exact=true
+maf_sha256=c6719ae11165da5cd1b581d9da43b9770ceb649dca748a6490fd5037e7a23f9c exact=true
+finished=2026-12-29T17:52:36+08:00
+=== [MULTI-NODE ALL DONE — 100% Mode 1A BIT-EXACT, 0 SHM LEAKS] 2026-12-29T17:52:36+08:00 ===

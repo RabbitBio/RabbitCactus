@@ -1,0 +1,47 @@
+========================================================================
+[HPC-RT Single-Node 592C Whole-Genome Run | p2_v11_592c_cache_sve2]
+Start       : 2026-12-28T19:20:23+08:00
+Host        : cn22274 | JobID=2787110
+Config      : np=16, maxCores=592, consCores=37, memPolicy=preferred
+HBM         : LASTZ_HBM_NODE=auto LASTZ_HBM_MODE=csr RC_HBM_MODE=auto
+HBM_INIT    : free/total=0 0 0MB
+Extra env   : OMP_WAIT_POLICY=ACTIVE KMP_BLOCKTIME=200 MAF_CORES=148 UCX_TLS=posix,sysv,self RC_MPI_SUB_WORKERS=1 RC_MPI_MAX_CONS_PER_NODE=2 RC_MPI_SEQ_CACHE_BYTES=4294967296 RC_MPI_DIST_BAR=auto RC_CAF_MAX_THREADS=auto
+Filesystem      Size  Used Avail Use% Mounted on
+tmpfs           251G  158M  251G   1% /dev/shm
+/a800_home      3.5P  2.7P  863T  76% /home/share
+               total        used        free      shared  buff/cache   available
+Mem:          513024       41000      469224        6633       12611      472024
+Cgroup mem  : dir=/sys/fs/cgroup/memory/batch/container_2787110_rg0_00000000_e01 hlimit=451584MB usage=1MB
+========================================================================
+The number of states is: 38
+The number of states is: 38
+The number of states is: 36
+The number of states is: 38
+The number of states is: 32
+The number of states is: 38
+The number of states is: 38
+The number of states is: 44
+The number of states is: 38
+The number of states is: 34
+[rabbit-cactus-mpi] Progressive alignment across 16 MPI ranks (1 nodes) finished in 7881.07s (plan=0.0560081s, preprocess=0s, align+cons=7845.36s, hal_export=35.5112s; ancestors=9, chunk_pairs=4250)
+=== [Stage 1 Align-MPI Done in 7890s | Starting Stage 2 hal2maf-mpi (4 isolated NUMA dies x 37T = 148T)] ===
+label=p2_v11_592c_cache_sve2
+host=cn22274
+job_id=2787110
+np=16
+max_cores=592
+cons_cores=37
+mem_policy=preferred
+align_sec=7890
+maf_sec=93
+total_sec=7983
+shm_leaks=0
+hbm_init=0 0 0MB
+hbm_final=0 0 0MB
+hbm_leak_pages=0
+hal_bytes=10825339935
+maf_bytes=2706643652
+hal_sha256=04bc9363916ee1c0edf96cd2aca0376ff9e7c45189b2777f436b08dddaa243f4 exact=true
+maf_sha256=c6719ae11165da5cd1b581d9da43b9770ceb649dca748a6490fd5037e7a23f9c exact=true
+finished=2026-12-28T21:33:58+08:00
+=== [ALL DONE — 100% Mode 1A BIT-EXACT, 0 HBM LEAKS] 2026-12-28T21:33:58+08:00 ===

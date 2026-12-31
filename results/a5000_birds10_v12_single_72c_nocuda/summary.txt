@@ -1,0 +1,17 @@
+label=v12_a5000_single_72c_nocuda_nosmt
+host=a5000 (2x Xeon Platinum 8373C 72C physical, pure-CPU ENABLE_CUDA=0, no-SMT, GCC 14.2)
+align_sec=13153
+maf_sec=58
+total_sec=13211
+align_wall=3:39:13
+maf_wall=0:57.19
+avg_cpu_pct=43.7
+peak_combined_rss_mib=148344.9
+peak_shm_used_mib=43058
+max_gpu_procs=0
+hal_bytes=10825339935
+maf_bytes=2706643652
+hal_sha256=04bc9363916ee1c0edf96cd2aca0376ff9e7c45189b2777f436b08dddaa243f4 exact=true
+maf_sha256=c6719ae11165da5cd1b581d9da43b9770ceb649dca748a6490fd5037e7a23f9c exact=true
+shm_leaks=0
+finished=2026-12-30T14:58:34+08:00

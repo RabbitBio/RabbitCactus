@@ -1,0 +1,23 @@
+	Command being timed: "/home/user_home/yzk/workspace/rc_v12_opt/bin/rabbit-cactus-hal2maf /dev/shm/yzk_birds10_run/work/js-maf /dev/shm/yzk_birds10_run/outputs/birds10.hal /dev/shm/yzk_birds10_run/outputs/chicken.maf.gz --maxCores 72 --refGenome galGal6 --noAncestors --outType norm --chunkSize 1000000 --batchCount 12 --logFile /dev/shm/yzk_birds10_run/02_maf.log"
+	User time (seconds): 1654.38
+	System time (seconds): 107.13
+	Percent of CPU this job got: 2739%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 1:04.31
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 76637008
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 2
+	Minor (reclaiming a frame) page faults: 2364961
+	Voluntary context switches: 2741365
+	Involuntary context switches: 2456
+	Swaps: 0
+	File system inputs: 0
+	File system outputs: 0
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0

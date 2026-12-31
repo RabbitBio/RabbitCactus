@@ -1,0 +1,23 @@
+	Command being timed: "/home/user_home/yzk/workspace/rc_v12_opt/bin_nocuda/rabbit-cactus /dev/shm/yzk_birds10_run_nocuda/work/js-align /dev/shm/yzk_birds10_data/birds10.txt /dev/shm/yzk_birds10_run_nocuda/outputs/birds10.hal --workDir /dev/shm/yzk_birds10_run_nocuda/work --maxCores 72 --consCores 72 --validate --logFile /home/user_home/yzk/workspace/rc_v12_opt/results_single_72c_nocuda/01_align.log"
+	User time (seconds): 823602.73
+	System time (seconds): 1573.39
+	Percent of CPU this job got: 6273%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 3:39:13
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 87341744
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 169
+	Minor (reclaiming a frame) page faults: 180994434
+	Voluntary context switches: 38836992
+	Involuntary context switches: 1852594
+	Swaps: 0
+	File system inputs: 0
+	File system outputs: 1336
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0
