@@ -1,0 +1,99 @@
+{
+  "n_leaves_official": 363,
+  "n_leaves_ours": 363,
+  "n_splits_official": 723,
+  "n_splits_ours": 723,
+  "n_splits_matched": 723,
+  "all_branches": {
+    "n_branches": 723,
+    "pearson_r": 0.968188,
+    "spearman_rho": 0.966097,
+    "sum_official": 18.8937,
+    "sum_ours": 19.1734,
+    "total_length_ratio": 1.0148,
+    "median_branch_ratio": 1.0726,
+    "mae": 0.003894
+  },
+  "leaf_branches": {
+    "n_branches": 363,
+    "pearson_r": 0.955385,
+    "spearman_rho": 0.951378,
+    "sum_official": 13.5427,
+    "sum_ours": 13.181,
+    "total_length_ratio": 0.9733,
+    "median_branch_ratio": 1.012,
+    "mae": 0.004877
+  },
+  "internal_branches": {
+    "n_branches": 360,
+    "pearson_r": 0.985804,
+    "spearman_rho": 0.928957,
+    "sum_official": 5.351,
+    "sum_ours": 5.9923,
+    "total_length_ratio": 1.1199,
+    "median_branch_ratio": 1.1607,
+    "mae": 0.002903
+  },
+  "top10_abs_diff": [
+    {
+      "branch": "Anhinga_rufa",
+      "official": 0.07832,
+      "ours": 0.02483,
+      "abs_diff": 0.05349
+    },
+    {
+      "branch": "Ceyx_cyanopectus",
+      "official": 0.1793,
+      "ours": 0.1382,
+      "abs_diff": 0.04111
+    },
+    {
+      "branch": "Spizella_passerina",
+      "official": 0.05708,
+      "ours": 0.02318,
+      "abs_diff": 0.03391
+    },
+    {
+      "branch": "Merops_nubicus",
+      "official": 0.16482,
+      "ours": 0.13096,
+      "abs_diff": 0.03386
+    },
+    {
+      "branch": "Scopus_umbretta",
+      "official": 0.08578,
+      "ours": 0.05394,
+      "abs_diff": 0.03184
+    },
+    {
+      "branch": "Neodrepanis_coruscans",
+      "official": 0.08398,
+      "ours": 0.05792,
+      "abs_diff": 0.02606
+    },
+    {
+      "branch": "Oxylabes_madagascariensis",
+      "official": 0.06407,
+      "ours": 0.03896,
+      "abs_diff": 0.02511
+    },
+    {
+      "branch": "Todus_mexicanus",
+      "official": 0.13241,
+      "ours": 0.10829,
+      "abs_diff": 0.02412
+    },
+    {
+      "branch": "birdAnc58",
+      "official": 0.10123,
+      "ours": 0.12387,
+      "abs_diff": 0.02264
+    },
+    {
+      "branch": "Semnornis_frantzii",
+      "official": 0.05339,
+      "ours": 0.03101,
+      "abs_diff": 0.02238
+    }
+  ]
+}

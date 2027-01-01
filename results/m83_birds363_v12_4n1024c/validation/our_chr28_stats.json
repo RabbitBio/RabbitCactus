@@ -1,0 +1,46 @@
+{
+  "source": "/publicfs01/fs1-m8/home/m8s001410/workspace/runs/m83_birds363_v12_4n1024c/validation/our_chr28.maf.gz",
+  "chr_len": 4742627,
+  "total_blocks": 142518,
+  "elapsed_s": 44.76,
+  "categories": {
+    "intergenic": {
+      "total_bp": 2699190,
+      "aligned_bp": 2667513,
+      "aligned_pct": 98.83,
+      "mean_depth_all_bp": 244.1,
+      "mean_depth_aligned_bp": 247.0
+    },
+    "intron": {
+      "total_bp": 1665875,
+      "aligned_bp": 1660104,
+      "aligned_pct": 99.65,
+      "mean_depth_all_bp": 273.9,
+      "mean_depth_aligned_bp": 274.9
+    },
+    "utr": {
+      "total_bp": 0,
+      "aligned_bp": 0,
+      "aligned_pct": 0.0,
+      "mean_depth_all_bp": 0.0,
+      "mean_depth_aligned_bp": 0.0
+    },
+    "cds": {
+      "total_bp": 377562,
+      "aligned_bp": 373825,
+      "aligned_pct": 99.01,
+      "mean_depth_all_bp": 318.6,
+      "mean_depth_aligned_bp": 321.7
+    }
+  },
+  "rep_species_block_span_bp": {
+    "Gallus_gallus": 4701442,
+    "Coturnix_japonica": 3859614,
+    "Meleagris_gallopavo": 4373552,
+    "Anas_platyrhynchos": 3941437,
+    "Taeniopygia_guttata": 2864897,
+    "Aquila_chrysaetos": 3984993,
+    "Aptenodytes_forsteri": 3895212,
+    "Struthio_camelus": 3651209
+  }
+}

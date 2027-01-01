@@ -1,0 +1,23 @@
+	Command being timed: "mpirun -np 4 --map-by ppr:2:node:PE=128 --bind-to core -x PATH -x LD_LIBRARY_PATH -x UCX_IB_FORK_INIT -x IBV_FORK_SAFE -x RDMAV_FORK_SAFE /publicfs01/fs1-m8/home/m8s001410/workspace/rabbit-cactus/bin/rabbit-cactus-hal2maf-mpi /publicfs01/fs1-m8/home/m8s001410/workspace/runs/m83_birds10_v12_2n512c_mpi/work_7358553/js-maf /publicfs01/fs1-m8/home/m8s001410/workspace/runs/m83_birds10_v12_2n512c_mpi/shards_7358553 /publicfs01/fs1-m8/home/m8s001410/workspace/runs/m83_birds10_v12_2n512c_mpi/chicken.maf.gz --maxCores 256 --refGenome galGal6 --noAncestors --outType norm --chunkSize 1000000 --batchCount 12 --logFile /publicfs01/fs1-m8/home/m8s001410/workspace/runs/m83_birds10_v12_2n512c_mpi/02_maf_mpi.log"
+	User time (seconds): 6043.38
+	System time (seconds): 91.20
+	Percent of CPU this job got: 3560%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 2:52.31
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 58108596
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 39
+	Minor (reclaiming a frame) page faults: 3239891
+	Voluntary context switches: 187977
+	Involuntary context switches: 7930
+	Swaps: 0
+	File system inputs: 1224
+	File system outputs: 0
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0

@@ -1,0 +1,91 @@
+{
+  "nseqs": 363,
+  "header_length": 1370267,
+  "counted_sites": 1370267,
+  "ntuples": 1024692,
+  "mean_species_per_4d_site": 260.86,
+  "frac_sites_ge200_species": 0.723,
+  "frac_sites_ge300_species": 0.7149,
+  "global_4d_gc_pct": 43.41,
+  "zero_coverage_species": 0,
+  "min_species_coverage": [
+    {
+      "species": "Anhinga_rufa",
+      "cov_pct": 59.96,
+      "gc_pct": 41.74
+    },
+    {
+      "species": "Neodrepanis_coruscans",
+      "cov_pct": 60.49,
+      "gc_pct": 45.11
+    },
+    {
+      "species": "Todus_mexicanus",
+      "cov_pct": 62.65,
+      "gc_pct": 45.8
+    },
+    {
+      "species": "Oxylabes_madagascariensis",
+      "cov_pct": 63.39,
+      "gc_pct": 46.92
+    },
+    {
+      "species": "Balaeniceps_rex",
+      "cov_pct": 63.5,
+      "gc_pct": 41.48
+    },
+    {
+      "species": "Limosa_lapponica",
+      "cov_pct": 63.95,
+      "gc_pct": 42.84
+    },
+    {
+      "species": "Tichodroma_muraria",
+      "cov_pct": 64.39,
+      "gc_pct": 47.16
+    },
+    {
+      "species": "Spizella_passerina",
+      "cov_pct": 64.58,
+      "gc_pct": 47.41
+    },
+    {
+      "species": "Sporophila_hypoxantha",
+      "cov_pct": 65.34,
+      "gc_pct": 46.23
+    },
+    {
+      "species": "Panurus_biarmicus",
+      "cov_pct": 65.46,
+      "gc_pct": 46.51
+    }
+  ],
+  "median_species_coverage_pct": 71.91,
+  "max_species_coverage": [
+    {
+      "species": "Tympanuchus_cupido",
+      "cov_pct": 81.0,
+      "gc_pct": 43.71
+    },
+    {
+      "species": "Numida_meleagris",
+      "cov_pct": 81.21,
+      "gc_pct": 44.53
+    },
+    {
+      "species": "Phasianus_colchicus",
+      "cov_pct": 82.35,
+      "gc_pct": 43.09
+    },
+    {
+      "species": "Coturnix_japonica",
+      "cov_pct": 82.53,
+      "gc_pct": 43.75
+    },
+    {
+      "species": "Gallus_gallus",
+      "cov_pct": 100.0,
+      "gc_pct": 47.29
+    }
+  ]
+}

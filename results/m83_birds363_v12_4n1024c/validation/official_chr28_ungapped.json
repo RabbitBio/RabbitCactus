@@ -1,0 +1,15 @@
+{
+  "elapsed_s": 177.7,
+  "tot_ref_bp_in_maf": 4142627,
+  "tot_ref_bp_ge2_species": 3867931,
+  "exact_ref_col_ungapped_bp": {
+    "Gallus_gallus": 4142627,
+    "Coturnix_japonica": 2865312,
+    "Meleagris_gallopavo": 3536279,
+    "Anas_platyrhynchos": 2906580,
+    "Taeniopygia_guttata": 1980209,
+    "Aquila_chrysaetos": 2895486,
+    "Aptenodytes_forsteri": 2893539,
+    "Struthio_camelus": 2668745
+  }
+}

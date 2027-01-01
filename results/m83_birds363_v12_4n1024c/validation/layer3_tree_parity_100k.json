@@ -1,0 +1,99 @@
+{
+  "n_leaves_official": 363,
+  "n_leaves_ours": 363,
+  "n_splits_official": 723,
+  "n_splits_ours": 723,
+  "n_splits_matched": 723,
+  "all_branches": {
+    "n_branches": 723,
+    "pearson_r": 0.975652,
+    "spearman_rho": 0.977909,
+    "sum_official": 16.5357,
+    "sum_ours": 19.1734,
+    "total_length_ratio": 1.1595,
+    "median_branch_ratio": 1.1645,
+    "mae": 0.004205
+  },
+  "leaf_branches": {
+    "n_branches": 363,
+    "pearson_r": 0.97292,
+    "spearman_rho": 0.98132,
+    "sum_official": 11.8604,
+    "sum_ours": 13.181,
+    "total_length_ratio": 1.1114,
+    "median_branch_ratio": 1.092,
+    "mae": 0.004477
+  },
+  "internal_branches": {
+    "n_branches": 360,
+    "pearson_r": 0.973444,
+    "spearman_rho": 0.936865,
+    "sum_official": 4.6754,
+    "sum_ours": 5.9923,
+    "total_length_ratio": 1.2817,
+    "median_branch_ratio": 1.3821,
+    "mae": 0.003932
+  },
+  "top10_abs_diff": [
+    {
+      "branch": "Ceyx_cyanopectus",
+      "official": 0.07567,
+      "ours": 0.1382,
+      "abs_diff": 0.06252
+    },
+    {
+      "branch": "Turnix_velox",
+      "official": 0.15009,
+      "ours": 0.21217,
+      "abs_diff": 0.06208
+    },
+    {
+      "branch": "birdAnc356",
+      "official": 0.07526,
+      "ours": 0.11651,
+      "abs_diff": 0.04125
+    },
+    {
+      "branch": "Brachypteracias_leptosomus",
+      "official": 0.06249,
+      "ours": 0.09603,
+      "abs_diff": 0.03354
+    },
+    {
+      "branch": "birdAnc58",
+      "official": 0.09237,
+      "ours": 0.12387,
+      "abs_diff": 0.0315
+    },
+    {
+      "branch": "birdAnc354",
+      "official": 0.04564,
+      "ours": 0.07583,
+      "abs_diff": 0.03019
+    },
+    {
+      "branch": "Bucco_capensis",
+      "official": 0.08082,
+      "ours": 0.11016,
+      "abs_diff": 0.02933
+    },
+    {
+      "branch": "birdAnc27",
+      "official": 0.07343,
+      "ours": 0.10068,
+      "abs_diff": 0.02725
+    },
+    {
+      "branch": "Merops_nubicus",
+      "official": 0.1039,
+      "ours": 0.13096,
+      "abs_diff": 0.02706
+    },
+    {
+      "branch": "birdAnc35",
+      "official": 0.07695,
+      "ours": 0.10382,
+      "abs_diff": 0.02687
+    }
+  ]
+}

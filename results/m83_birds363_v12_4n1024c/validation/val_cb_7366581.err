@@ -1,0 +1,29 @@
+rc_dag_scheduler.cpp: In lambda function:
+rc_dag_scheduler.cpp:2455:13: warning: missing initializer for member ‘rc_engine::executeProgressiveWorkflow(const EngineRunOptions&, const EngineBinPaths&)::TargetBatchGroup::jobs’ [-Wmissing-field-initializers]
+ 2455 |             };
+      |             ^
+rc_dag_scheduler.cpp: In lambda function:
+rc_dag_scheduler.cpp:2871:40: warning: ‘void* memset(void*, int, size_t)’ clearing an object of non-trivial type ‘struct rc_engine::executeProgressiveWorkflow(const EngineRunOptions&, const EngineBinPaths&)::RcConsLiveLeaseWire’; use assignment or value-initialization instead [-Wclass-memaccess]
+ 2871 |                             std::memset(leasePtr, 0, sizeof(*leasePtr));
+      |                             ~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+rc_dag_scheduler.cpp:2493:12: note: ‘struct rc_engine::executeProgressiveWorkflow(const EngineRunOptions&, const EngineBinPaths&)::RcConsLiveLeaseWire’ declared here
+ 2493 |     struct RcConsLiveLeaseWire {
+      |            ^~~~~~~~~~~~~~~~~~~
+../lastz/lz_glue/gapped_extend.c: In function ‘gappily_extend_hsps’:
+../lastz/lz_glue/gapped_extend.c:7758:26: warning: ‘st.seg’ may be used uninitialized [-Wmaybe-uninitialized]
+ 7758 |                 segment* seg = &st.seg[0];
+      |                          ^
+../lastz/lz_glue/gapped_extend.c:7757:26: note: ‘st’ declared here
+ 7757 |                 segtable st;
+      |                          ^
+../lastz/lz_glue/gapped_extend.c: In function ‘gappily_extend_hsps’:
+../lastz/lz_glue/gapped_extend.c:7758:26: warning: ‘st.seg’ may be used uninitialized [-Wmaybe-uninitialized]
+ 7758 |                 segment* seg = &st.seg[0];
+      |                          ^
+../lastz/lz_glue/gapped_extend.c:7757:26: note: ‘st’ declared here
+ 7757 |                 segtable st;
+      |                          ^
+[rabbit-hal4dExtract] Bounded-RAM clade-batched mode: 9 clade batches (full est 1145 GiB > budget 180 GiB)
+[rabbit-hal4dExtract] Bounded-RAM clade-batched mode: 9 clade batches (full est 1145 GiB > budget 180 GiB)
+[rabbit-halPhyloP] Bounded-RAM clade-batched mode: 9 clade batches (full est 1145 GiB > budget 180 GiB)
+[rabbit-hal2maf] Bounded-RAM clade-batched mode: 9 clade batches (full est 1145 GiB > budget 180 GiB)

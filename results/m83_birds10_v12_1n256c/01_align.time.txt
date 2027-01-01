@@ -1,0 +1,23 @@
+	Command being timed: "/publicfs01/fs1-m8/home/m8s001410/workspace/rabbit-cactus/bin/rabbit-cactus /dev/shm/rc_v12_b10_7354238/work/js-align /dev/shm/rc_v12_b10_7354238/data/birds10.txt /dev/shm/rc_v12_b10_7354238/outputs/birds10.hal --workDir /dev/shm/rc_v12_b10_7354238/work --maxCores 256 --consCores 256 --validate --logFile /publicfs01/fs1-m8/home/m8s001410/workspace/runs/m83_birds10_v12_1n256c/01_align.log"
+	User time (seconds): 806001.46
+	System time (seconds): 4084.70
+	Percent of CPU this job got: 18516%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 1:12:55
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 95237388
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 1683
+	Minor (reclaiming a frame) page faults: 115493768
+	Voluntary context switches: 91766799
+	Involuntary context switches: 27149143
+	Swaps: 0
+	File system inputs: 79760
+	File system outputs: 0
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0

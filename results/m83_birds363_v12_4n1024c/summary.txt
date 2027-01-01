@@ -1,0 +1,11 @@
+label=v12_m83_birds363_4n1024c_mpi
+version=v12 (f38ffdc)
+job_id=7359230
+nodes=m3cq2204,m3cr[0404,0503,0505]
+topology=4N x 2 ranks/node (8 ranks x 128C = 1024C Zen 5, OpenMPI 4.1.0 + UCX 100G IB)
+align_sec=30465
+shard_count=362
+shard_size=422G
+validate=true
+shm_leaks=0
+finished=2027-01-01T13:11:31+08:00

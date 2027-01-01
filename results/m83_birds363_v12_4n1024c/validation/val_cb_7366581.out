@@ -1,0 +1,246 @@
+=== Host, Memory & Build ===
+m3cr0304.para.bscc
+              total        used        free      shared  buff/cache   available
+Mem:          755Gi        12Gi       728Gi        14Gi        14Gi       725Gi
+Swap:            0B          0B          0B
+Fri Jan  1 14:04:56 CST 2027
+make -C components/lastz CC="gcc" AR="ar" ISA="native" EXTRA_CFLAGS="-mno-avxvnni -mno-avx512bf16 -mno-avx512fp16" EXTRA_LDFLAGS="" librc_lastz.a rabbitlastz rabbitlastz-fill bench_1core
+make -C components/red CXX="g++" AR="ar" ISA="native" EXTRA_CXXFLAGS="-mno-avxvnni -mno-avx512bf16 -mno-avx512fp16" EXTRA_LDFLAGS="" all
+make -C components/consolidated CC="gcc" CXX="g++" AR="ar" RANLIB="ranlib" ISA="native" SIMDE_DIR="" EXTRA_CFLAGS="-mno-avxvnni -mno-avx512bf16 -mno-avx512fp16" EXTRA_CXXFLAGS="-mno-avxvnni -mno-avx512bf16 -mno-avx512fp16" EXTRA_LDFLAGS="" all
+make -C deps/zstd CC="gcc" AR="ar" ISA="native" EXTRA_CFLAGS="-mno-avxvnni -mno-avx512bf16 -mno-avx512fp16" all
+make[1]: Entering directory '/publicfs01/fs1-m8/home/m8s001410/workspace/rabbit-cactus/components/red'
+make[1]: Entering directory '/publicfs01/fs1-m8/home/m8s001410/workspace/rabbit-cactus/components/consolidated'
+make[1]: Entering directory '/publicfs01/fs1-m8/home/m8s001410/workspace/rabbit-cactus/deps/zstd'
+make[1]: Entering directory '/publicfs01/fs1-m8/home/m8s001410/workspace/rabbit-cactus/components/lastz'
+make[1]: Nothing to be done for 'all'.
+make[1]: Leaving directory '/publicfs01/fs1-m8/home/m8s001410/workspace/rabbit-cactus/deps/zstd'
+make -C deps/libdeflate CC="gcc" AR="ar" ISA="native" EXTRA_CFLAGS="-mno-avxvnni -mno-avx512bf16 -mno-avx512fp16" all
+make[1]: Entering directory '/publicfs01/fs1-m8/home/m8s001410/workspace/rabbit-cactus/deps/libdeflate'
+make[1]: Nothing to be done for 'all'.
+make[1]: Leaving directory '/publicfs01/fs1-m8/home/m8s001410/workspace/rabbit-cactus/components/red'
+mkdir -p bin
+cp -f components/red/rabbit-red bin/rabbit-red
+make[1]: Nothing to be done for 'all'.
+make[1]: Leaving directory '/publicfs01/fs1-m8/home/m8s001410/workspace/rabbit-cactus/deps/libdeflate'
+make[1]: 'librc_lastz.a' is up to date.
+make[1]: 'rabbitlastz' is up to date.
+make[1]: 'rabbitlastz-fill' is up to date.
+make[1]: 'bench_1core' is up to date.
+make[1]: Leaving directory '/publicfs01/fs1-m8/home/m8s001410/workspace/rabbit-cactus/components/lastz'
+mkdir -p bin
+cp -f components/lastz/rabbitlastz bin/rabbitlastz
+cp -f components/lastz/rabbitlastz-fill bin/rabbitlastz-fill
+make[1]: Nothing to be done for 'all'.
+make[1]: Leaving directory '/publicfs01/fs1-m8/home/m8s001410/workspace/rabbit-cactus/components/consolidated'
+make -C components/paffy CC="gcc" CXX="g++" AR="ar" ISA="native" EXTRA_CFLAGS="-mno-avxvnni -mno-avx512bf16 -mno-avx512fp16" EXTRA_CXXFLAGS="-mno-avxvnni -mno-avx512bf16 -mno-avx512fp16" EXTRA_LDFLAGS="" all
+make -C components/chal CC="gcc" CXX="g++" AR="ar" ISA="native" EXTRA_CFLAGS="-mno-avxvnni -mno-avx512bf16 -mno-avx512fp16" EXTRA_CXXFLAGS="-mno-avxvnni -mno-avx512bf16 -mno-avx512fp16" EXTRA_LDFLAGS="" all
+make[1]: Entering directory '/publicfs01/fs1-m8/home/m8s001410/workspace/rabbit-cactus/components/paffy'
+make[1]: Entering directory '/publicfs01/fs1-m8/home/m8s001410/workspace/rabbit-cactus/components/chal'
+make[1]: Nothing to be done for 'all'.
+make[1]: Leaving directory '/publicfs01/fs1-m8/home/m8s001410/workspace/rabbit-cactus/components/paffy'
+mkdir -p bin
+cp -f components/paffy/rabbit-paffy bin/rabbit-paffy
+g++ -O3 -std=c++17 -Wall -Wextra -fopenmp -fPIC -DNDEBUG -march=native -I../../include -I../../deps/zstd -I../../deps/libdeflate -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -Itaffy/inc -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 -c chal_io.cpp -o chal_io.o
+g++ -O3 -std=c++17 -Wall -Wextra -fopenmp -fPIC -DNDEBUG -march=native -I../../include -I../../deps/zstd -I../../deps/libdeflate -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -Itaffy/inc -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 -c chal_c2h_builder.cpp -o chal_c2h_builder.o
+g++ -O3 -std=c++17 -Wall -Wextra -fopenmp -fPIC -DNDEBUG -march=native -I../../include -I../../deps/zstd -I../../deps/libdeflate -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -Itaffy/inc -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 -c chal_maf_export.cpp -o chal_maf_export.o
+cp -f components/paffy/rabbit-faffy bin/rabbit-faffy
+g++ -O3 -std=c++17 -Wall -Wextra -fopenmp -fPIC -DNDEBUG -march=native -I../../include -I../../deps/zstd -I../../deps/libdeflate -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -Itaffy/inc -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 -c chal_taffy_bridge.cpp -o chal_taffy_bridge.o
+g++ -O3 -std=c++17 -Wall -Wextra -fopenmp -fPIC -DNDEBUG -march=native -I../../include -I../../deps/zstd -I../../deps/libdeflate -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -Itaffy/inc -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 -c chal_4d_extract.cpp -o chal_4d_extract.o
+g++ -O3 -std=c++17 -Wall -Wextra -fopenmp -fPIC -DNDEBUG -march=native -I../../include -I../../deps/zstd -I../../deps/libdeflate -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -Itaffy/inc -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 -c chal_phylop.cpp -o chal_phylop.o
+g++ -O3 -std=c++17 -Wall -Wextra -fopenmp -fPIC -DNDEBUG -march=native -I../../include -I../../deps/zstd -I../../deps/libdeflate -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -Itaffy/inc -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 -c halAppendCactusSubtree_main.cpp -o halAppendCactusSubtree_main.o
+g++ -O3 -std=c++17 -Wall -Wextra -fopenmp -fPIC -DNDEBUG -march=native -I../../include -I../../deps/zstd -I../../deps/libdeflate -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -Itaffy/inc -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 -c halAppendSubtree_main.cpp -o halAppendSubtree_main.o
+g++ -O3 -std=c++17 -Wall -Wextra -fopenmp -fPIC -DNDEBUG -march=native -I../../include -I../../deps/zstd -I../../deps/libdeflate -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -Itaffy/inc -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 -c halStats_main.cpp -o halStats_main.o
+g++ -O3 -std=c++17 -Wall -Wextra -fopenmp -fPIC -DNDEBUG -march=native -I../../include -I../../deps/zstd -I../../deps/libdeflate -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -Itaffy/inc -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 -c halSetMetadata_main.cpp -o halSetMetadata_main.o
+g++ -O3 -std=c++17 -Wall -Wextra -fopenmp -fPIC -DNDEBUG -march=native -I../../include -I../../deps/zstd -I../../deps/libdeflate -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -Itaffy/inc -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 -c hal2fasta_main.cpp -o hal2fasta_main.o
+g++ -O3 -std=c++17 -Wall -Wextra -fopenmp -fPIC -DNDEBUG -march=native -I../../include -I../../deps/zstd -I../../deps/libdeflate -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -Itaffy/inc -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 -c hal2maf_main.cpp -o hal2maf_main.o
+g++ -O3 -std=c++17 -Wall -Wextra -fopenmp -fPIC -DNDEBUG -march=native -I../../include -I../../deps/zstd -I../../deps/libdeflate -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -Itaffy/inc -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 -c hal4dExtract_main.cpp -o hal4dExtract_main.o
+g++ -O3 -std=c++17 -Wall -Wextra -fopenmp -fPIC -DNDEBUG -march=native -I../../include -I../../deps/zstd -I../../deps/libdeflate -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -Itaffy/inc -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 -c halPhyloP_main.cpp -o halPhyloP_main.o
+g++ -O3 -std=c++17 -Wall -Wextra -fopenmp -fPIC -DNDEBUG -march=native -I../../include -I../../deps/zstd -I../../deps/libdeflate -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -Itaffy/inc -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 -c taffy_main.cpp -o taffy_main.o
+g++ -O3 -std=c++17 -Wall -Wextra -fopenmp -fPIC -DNDEBUG -march=native -I../../include -I../../deps/zstd -I../../deps/libdeflate -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -Itaffy/inc -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 -c chal2hal_main.cpp -o chal2hal_main.o
+rm -f librc_chal.a
+ar rcs librc_chal.a chal_io.o chal_c2h_builder.o chal_maf_export.o chal_taffy_bridge.o chal_4d_extract.o chal_phylop.o taffy/impl/alignment_block.o taffy/impl/block_reader.o taffy/impl/line_iterator.o taffy/impl/maf.o taffy/impl/merge_adjacent_alignments.o taffy/impl/ond.o taffy/impl/paf.o taffy/impl/prefix_sort.o taffy/impl/remote_io.o taffy/impl/taf.o taffy/impl/tai.o taffy/impl/wiggle.o taffy/taf_annotate.o taffy/taf_index.o taffy/taf_norm.o taffy/taf_sort.o taffy/taf_stats.o taffy/taf_view.o
+g++ -O3 -std=c++17 -Wall -Wextra -fopenmp -fPIC -DNDEBUG -march=native -I../../include -I../../deps/zstd -I../../deps/libdeflate -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -Itaffy/inc -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 halAppendCactusSubtree_main.o librc_chal.a -o rabbit-halAppendCactusSubtree -fopenmp  ../../deps/zstd/libzstd.a ../../deps/libdeflate/libdeflate.a ../consolidated/build/lib/libabpoa.a ../consolidated/build/lib/sonLib.a -lz -lm -lpthread
+g++ -O3 -std=c++17 -Wall -Wextra -fopenmp -fPIC -DNDEBUG -march=native -I../../include -I../../deps/zstd -I../../deps/libdeflate -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -Itaffy/inc -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 halAppendSubtree_main.o librc_chal.a -o rabbit-halAppendSubtree -fopenmp  ../../deps/zstd/libzstd.a ../../deps/libdeflate/libdeflate.a ../consolidated/build/lib/libabpoa.a ../consolidated/build/lib/sonLib.a -lz -lm -lpthread
+g++ -O3 -std=c++17 -Wall -Wextra -fopenmp -fPIC -DNDEBUG -march=native -I../../include -I../../deps/zstd -I../../deps/libdeflate -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -Itaffy/inc -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 halStats_main.o librc_chal.a -o rabbit-halStats -fopenmp  ../../deps/zstd/libzstd.a ../../deps/libdeflate/libdeflate.a ../consolidated/build/lib/libabpoa.a ../consolidated/build/lib/sonLib.a -lz -lm -lpthread
+g++ -O3 -std=c++17 -Wall -Wextra -fopenmp -fPIC -DNDEBUG -march=native -I../../include -I../../deps/zstd -I../../deps/libdeflate -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -Itaffy/inc -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 halSetMetadata_main.o librc_chal.a -o rabbit-halSetMetadata -fopenmp  ../../deps/zstd/libzstd.a ../../deps/libdeflate/libdeflate.a ../consolidated/build/lib/libabpoa.a ../consolidated/build/lib/sonLib.a -lz -lm -lpthread
+g++ -O3 -std=c++17 -Wall -Wextra -fopenmp -fPIC -DNDEBUG -march=native -I../../include -I../../deps/zstd -I../../deps/libdeflate -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -Itaffy/inc -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 hal2fasta_main.o librc_chal.a -o rabbit-hal2fasta -fopenmp  ../../deps/zstd/libzstd.a ../../deps/libdeflate/libdeflate.a ../consolidated/build/lib/libabpoa.a ../consolidated/build/lib/sonLib.a -lz -lm -lpthread
+g++ -O3 -std=c++17 -Wall -Wextra -fopenmp -fPIC -DNDEBUG -march=native -I../../include -I../../deps/zstd -I../../deps/libdeflate -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -Itaffy/inc -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 hal2maf_main.o librc_chal.a -o rabbit-hal2maf -fopenmp  ../../deps/zstd/libzstd.a ../../deps/libdeflate/libdeflate.a ../consolidated/build/lib/libabpoa.a ../consolidated/build/lib/sonLib.a -lz -lm -lpthread
+g++ -O3 -std=c++17 -Wall -Wextra -fopenmp -fPIC -DNDEBUG -march=native -I../../include -I../../deps/zstd -I../../deps/libdeflate -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -Itaffy/inc -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 hal4dExtract_main.o librc_chal.a -o rabbit-hal4dExtract -fopenmp  ../../deps/zstd/libzstd.a ../../deps/libdeflate/libdeflate.a ../consolidated/build/lib/libabpoa.a ../consolidated/build/lib/sonLib.a -lz -lm -lpthread
+g++ -O3 -std=c++17 -Wall -Wextra -fopenmp -fPIC -DNDEBUG -march=native -I../../include -I../../deps/zstd -I../../deps/libdeflate -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -Itaffy/inc -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 halPhyloP_main.o librc_chal.a -o rabbit-halPhyloP -fopenmp  ../../deps/zstd/libzstd.a ../../deps/libdeflate/libdeflate.a ../consolidated/build/lib/libabpoa.a ../consolidated/build/lib/sonLib.a -lz -lm -lpthread
+g++ -O3 -std=c++17 -Wall -Wextra -fopenmp -fPIC -DNDEBUG -march=native -I../../include -I../../deps/zstd -I../../deps/libdeflate -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -Itaffy/inc -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 taffy_main.o librc_chal.a -o rabbit-taffy -fopenmp  ../../deps/zstd/libzstd.a ../../deps/libdeflate/libdeflate.a ../consolidated/build/lib/libabpoa.a ../consolidated/build/lib/sonLib.a -lz -lm -lpthread
+g++ -O3 -std=c++17 -Wall -Wextra -fopenmp -fPIC -DNDEBUG -march=native -I../../include -I../../deps/zstd -I../../deps/libdeflate -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -Itaffy/inc -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 cactus_hal2maf_main.cpp librc_chal.a -o rabbit-cactus-hal2maf -fopenmp  ../../deps/zstd/libzstd.a ../../deps/libdeflate/libdeflate.a ../consolidated/build/lib/libabpoa.a ../consolidated/build/lib/sonLib.a -lz -lm -lpthread
+g++ -O3 -std=c++17 -Wall -Wextra -fopenmp -fPIC -DNDEBUG -march=native -I../../include -I../../deps/zstd -I../../deps/libdeflate -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -Itaffy/inc -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 chal2hal_main.o librc_chal.a -o chal2hal -fopenmp  ../../deps/zstd/libzstd.a ../../deps/libdeflate/libdeflate.a ../consolidated/build/lib/libabpoa.a ../consolidated/build/lib/sonLib.a -lz -lm -lpthread
+make[1]: Leaving directory '/publicfs01/fs1-m8/home/m8s001410/workspace/rabbit-cactus/components/chal'
+mkdir -p bin
+for b in rabbit-halAppendCactusSubtree rabbit-halAppendSubtree rabbit-halStats rabbit-halSetMetadata rabbit-hal2fasta rabbit-hal2maf rabbit-hal4dExtract rabbit-halPhyloP rabbit-taffy rabbit-cactus-hal2maf chal2hal; do cp -f components/chal/$b bin/$b; done
+ln -sfn rabbit-hal2maf bin/chal2maf
+ln -sfn rabbit-hal4dExtract bin/rabbit-chal-4d
+ln -sfn rabbit-halPhyloP bin/rabbit-chal-phylop
+make -C components/engine CXX="g++" AR="ar" ISA="native" EXTRA_CXXFLAGS="-mno-avxvnni -mno-avx512bf16 -mno-avx512fp16" EXTRA_LDFLAGS="" all
+make[1]: Entering directory '/publicfs01/fs1-m8/home/m8s001410/workspace/rabbit-cactus/components/engine'
+g++ -O3 -std=c++20 -march=native -fopenmp -fPIC -DNDEBUG -Wall -Wextra  -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 -I../../include -I../chal -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -I../chal/taffy/inc -I../../deps/zstd -I../../deps/libdeflate  -c rc_xml_config.cpp -o rc_xml_config.o
+g++ -O3 -std=c++20 -march=native -fopenmp -fPIC -DNDEBUG -Wall -Wextra  -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 -I../../include -I../chal -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -I../chal/taffy/inc -I../../deps/zstd -I../../deps/libdeflate  -c rc_tree_planner.cpp -o rc_tree_planner.o
+g++ -O3 -std=c++20 -march=native -fopenmp -fPIC -DNDEBUG -Wall -Wextra  -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 -I../../include -I../chal -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -I../chal/taffy/inc -I../../deps/zstd -I../../deps/libdeflate  -c rc_preprocess.cpp -o rc_preprocess.o
+g++ -O3 -std=c++20 -march=native -fopenmp -fPIC -DNDEBUG -Wall -Wextra  -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 -I../../include -I../chal -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -I../chal/taffy/inc -I../../deps/zstd -I../../deps/libdeflate  -c rc_dag_scheduler.cpp -o rc_dag_scheduler.o
+g++ -O3 -std=c++20 -march=native -fopenmp -fPIC -DNDEBUG -Wall -Wextra  -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 -I../../include -I../chal -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -I../chal/taffy/inc -I../../deps/zstd -I../../deps/libdeflate  -c rc_cactus_main.cpp -o rc_cactus_main.o
+rm -f librc_engine.a
+ar rcs librc_engine.a rc_xml_config.o rc_tree_planner.o rc_preprocess.o rc_dag_scheduler.o
+g++ -O3 -std=c++20 -march=native -fopenmp -fPIC -DNDEBUG -Wall -Wextra  -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 rc_cactus_main.o -Wl,--start-group librc_engine.a ../red/librc_red.a ../lastz/librc_lastz.a ../paffy/librc_paffy.a ../chal/librc_chal.a ../consolidated/build/lib/stPaf.a ../consolidated/build/lib/libabpoa.a ../consolidated/build/lib/sonLib.a ../../deps/zstd/libzstd.a ../../deps/libdeflate/libdeflate.a -Wl,--end-group -lz  -lpthread -lm -o rabbit-cactus -fopenmp 
+make[1]: Leaving directory '/publicfs01/fs1-m8/home/m8s001410/workspace/rabbit-cactus/components/engine'
+mkdir -p bin
+cp -f components/engine/rabbit-cactus bin/rabbit-cactus
+mkdir -p dropin
+ln -sfn ../bin/rabbit-cactus dropin/cactus
+ln -sfn ../bin/rabbitlastz dropin/lastz
+ln -sfn ../bin/rabbitlastz-fill dropin/alnfill
+ln -sfn ../bin/rabbit-red dropin/Red
+ln -sfn ../bin/rabbit-paffy dropin/paffy
+ln -sfn ../bin/rabbit-faffy dropin/faffy
+ln -sfn ../bin/rabbit-consolidated dropin/cactus_consolidated
+ln -sfn ../bin/rabbit-halAppendCactusSubtree dropin/halAppendCactusSubtree
+ln -sfn ../bin/rabbit-halAppendSubtree dropin/halAppendSubtree
+ln -sfn ../bin/rabbit-halStats dropin/halStats
+ln -sfn ../bin/rabbit-halSetMetadata dropin/halSetMetadata
+ln -sfn ../bin/rabbit-hal2fasta dropin/hal2fasta
+ln -sfn ../bin/rabbit-hal2maf dropin/hal2maf
+ln -sfn ../bin/rabbit-hal4dExtract dropin/hal4dExtract
+ln -sfn ../bin/rabbit-halPhyloP dropin/halPhyloP
+ln -sfn ../bin/rabbit-taffy dropin/taffy
+ln -sfn ../bin/rabbit-cactus-hal2maf dropin/cactus-hal2maf
+ln -sfn ../bin/chal2hal dropin/chal2hal
+make -C components/engine CXX="g++" MPICXX="mpicxx" AR="ar" ISA="native" EXTRA_CXXFLAGS="-mno-avxvnni -mno-avx512bf16 -mno-avx512fp16" EXTRA_LDFLAGS="" mpi
+make[1]: Entering directory '/publicfs01/fs1-m8/home/m8s001410/workspace/rabbit-cactus/components/engine'
+mpicxx -O3 -std=c++20 -march=native -fopenmp -fPIC -DNDEBUG -Wall -Wextra  -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 -I../../include -I../chal -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -I../chal/taffy/inc -I../../deps/zstd -I../../deps/libdeflate  -c rc_cactus_mpi_main.cpp -o rc_cactus_mpi_main.o
+mpicxx -O3 -std=c++20 -march=native -fopenmp -fPIC -DNDEBUG -Wall -Wextra  -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 -I../../include -I../chal -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -I../chal/taffy/inc -I../../deps/zstd -I../../deps/libdeflate  -c rc_mpi_transport.cpp -o rc_mpi_transport.o
+g++ -O3 -std=c++20 -march=native -fopenmp -fPIC -DNDEBUG -Wall -Wextra  -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 -I../../include -I../chal -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -I../chal/taffy/inc -I../../deps/zstd -I../../deps/libdeflate  -c rc_zygote.cpp -o rc_zygote.o
+g++ -O3 -std=c++20 -march=native -fopenmp -fPIC -DNDEBUG -Wall -Wextra  -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 -I../../include -I../chal -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -I../chal/taffy/inc -I../../deps/zstd -I../../deps/libdeflate  -c rc_b10k_coord.cpp -o rc_b10k_coord.o
+mpicxx -O3 -std=c++20 -march=native -fopenmp -fPIC -DNDEBUG -Wall -Wextra  -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 -I../../include -I../chal -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -I../chal/taffy/inc -I../../deps/zstd -I../../deps/libdeflate  -c rc_mpi_runner.cpp -o rc_mpi_runner.o
+mpicxx -O3 -std=c++20 -march=native -fopenmp -fPIC -DNDEBUG -Wall -Wextra  -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 -I../../include -I../chal -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -I../chal/taffy/inc -I../../deps/zstd -I../../deps/libdeflate  -c ../chal/cactus_hal2maf_mpi_main.cpp -o cactus_hal2maf_mpi_main.o
+mpicxx -O3 -std=c++20 -march=native -fopenmp -fPIC -DNDEBUG -Wall -Wextra  -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 -I../../include -I../chal -I../consolidated/deps/sonLib/C/inc -I../consolidated/deps/abPOA/include -I../chal/taffy/inc -I../../deps/zstd -I../../deps/libdeflate  -c ../chal/cactus_phylop_mpi_main.cpp -o cactus_phylop_mpi_main.o
+mpicxx -O3 -std=c++20 -march=native -fopenmp -fPIC -DNDEBUG -Wall -Wextra  -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 cactus_phylop_mpi_main.o rc_mpi_transport.o -Wl,--start-group ../chal/librc_chal.a ../consolidated/build/lib/libabpoa.a ../consolidated/build/lib/sonLib.a ../../deps/zstd/libzstd.a ../../deps/libdeflate/libdeflate.a -Wl,--end-group -lz -lpthread -lm -o rabbit-cactus-phylop-mpi -fopenmp 
+mpicxx -O3 -std=c++20 -march=native -fopenmp -fPIC -DNDEBUG -Wall -Wextra  -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 cactus_hal2maf_mpi_main.o rc_mpi_transport.o -Wl,--start-group ../chal/librc_chal.a ../consolidated/build/lib/libabpoa.a ../consolidated/build/lib/sonLib.a ../../deps/zstd/libzstd.a ../../deps/libdeflate/libdeflate.a -Wl,--end-group -lz -lpthread -lm -o rabbit-cactus-hal2maf-mpi -fopenmp 
+mpicxx -O3 -std=c++20 -march=native -fopenmp -fPIC -DNDEBUG -Wall -Wextra  -mno-avxvnni -mno-avx512bf16 -mno-avx512fp16 rc_cactus_mpi_main.o rc_mpi_transport.o rc_zygote.o rc_b10k_coord.o rc_mpi_runner.o -Wl,--start-group librc_engine.a ../red/librc_red.a ../lastz/librc_lastz.a ../paffy/librc_paffy.a ../chal/librc_chal.a ../consolidated/build/lib/stPaf.a ../consolidated/build/lib/libabpoa.a ../consolidated/build/lib/sonLib.a ../../deps/zstd/libzstd.a ../../deps/libdeflate/libdeflate.a -Wl,--end-group -lz  -lpthread -lm -o rabbit-cactus-mpi -fopenmp 
+make[1]: Leaving directory '/publicfs01/fs1-m8/home/m8s001410/workspace/rabbit-cactus/components/engine'
+mkdir -p bin
+cp -f components/engine/rabbit-cactus-mpi bin/rabbit-cactus-mpi
+cp -f components/engine/rabbit-cactus-hal2maf-mpi bin/rabbit-cactus-hal2maf-mpi
+cp -f components/engine/rabbit-cactus-phylop-mpi bin/rabbit-cactus-phylop-mpi
+Build completed at Fri Jan  1 14:05:27 CST 2027
+
+=== [Step 1/5] Layer 3a: rabbit-hal4dExtract (genome-wide 17,874 genes -> 4D BED + PHAST .ss) ===
+--- l3a_4d summary ---
+NSEQS = 363
+LENGTH = 3859106
+TUPLE_SIZE = 1
+NTUPLES = 3321965
+NAMES = Podiceps_cristatus,Podilymbus_podiceps,Phoenicopterus_ruber,Mesitornis_unicolor,Syrrhaptes_paradoxus,Pterocles_gutturalis,Pterocles_burchelli,Columbina_picui,Patagioenas_fasciata,Columba_livia,Alopecoenas_beccarii,Caloenas_nicobarica,Steatornis_caripensis,Nyctibius_grandis,Nyctibius_bracteatus,Podargus_strigoides,Aegotheles_bennettii,Chaetura_pelagica,Hemiprocne_comata,Oreotrochilus_melanogaster,Calypte_anna,Chordeiles_acutipennis,Antrostomus_carolinensis,Nyctiprogne_leucopyga,Tauraco_erythrolophus,Corythaixoides_concolor,Corythaeola_cristata,Lophotis_ruficrista,Chlamydotis_macqueenii,Ardeotis_kori,Crotophaga_sulcirostris,Geococcyx_californianus,Centropus_bengalensis,Centropus_unirufus,Ceuthmochares_aereus,Piaya_cayana,Cuculus_canorus,Leptosomus_discolor,Rhinopomastus_cyanomelas,Upupa_epops,Buceros_rhinoceros,Bucorvus_abyssinicus,Merops_nubicus,Eurystomus_gularis,Brachypteracias_leptosomus,Todus_mexicanus,Ceyx_cyanopectus,Chloroceryle_aenea,Halcyon_senegalensis,Baryphthengus_martii,Bucco_capensis,Galbula_dea,Picoides_pubescens,Indicator_maculatus,Psilopogon_haemacephalus,Eubucco_bourcierii,Ramphastos_sulfuratus,Semnornis_frantzii,Tricholaema_leucomelas,Trogon_melanurus,Apaloderma_vittatum,Urocolius_indicus,Colius_striatus,Tyto_alba,Strix_occidentalis,Ciccaba_nigrolineata,Glaucidium_brasilianum,Cathartes_aura,Sagittarius_serpentarius,Pandion_haliaetus,Circaetus_pectoralis,Haliaeetus_albicilla,Haliaeetus_leucocephalus,Spizaetus_tyrannus,Aquila_chrysaetos,Cariama_cristata,Chunga_burmeisteri,Nestor_notabilis,Melopsittacus_undulatus,Agapornis_roseicollis,Amazona_guildingii,Probosciger_aterrimus,Eolophus_roseicapillus,Acanthisitta_chloris,Atrichornis_clamosus,Menura_novaehollandiae,Ptilonorhynchus_violaceus,Climacteris_rufus,Malurus_elegans,Dasyornis_broadbenti,Origma_solitaria,Pardalotus_punctatus,Grantiella_picta,Pomatostomus_ruficeps,Orthonyx_spaldingii,Ptilorrhoa_leucosticta,Mohoua_ochrocephala,Daphoenositta_chrysoptera,Eulacestoma_nigropectus,Oreocharis_arfaki,Pteruthius_melanotis,Vireo_altiloquus,Erpornis_zantholeuca,Oriolus_oriolus,Pachycephala_philippinensis,Falcunculus_frontatus,Aleadryas_rufinucha,Chaetorhynchus_papuensis,Rhipidura_dahli,Dicrurus_megarhynchus,Struthidea_cinerea,Aphelocoma_coerulescens,Corvus_moneduloides,Corvus_brachyrhynchos,Corvus_cornix,Lanius_ludovicianus,Ifrita_kowaldi,Paradisaea_raggiana,Myiagra_hebetior,Machaerirhynchus_nigripectus,Rhagologus_leucostigma,Dryoscopus_gambensis,Dyaphorophyia_castanea,Mystacornis_crossleyi,Gymnorhina_tibicen,Edolisoma_coerulescens,Cnemophilus_loriae,Notiomystis_cincta,Callaeas_wilsoni,Anthoscopus_minutus,Poecile_atricapillus,Pseudopodoces_humilis,Parus_major,Panurus_biarmicus,Alaudala_cheleensis,Sylvietta_virens,Cisticola_juncidis,Hippolais_icterina,Acrocephalus_arundinaceus,Oxylabes_madagascariensis,Donacobius_atricapilla,Locustella_ochotensis,Hirundo_rustica,Phylloscopus_trochilus,Rhadina_sibilatrix,Hylia_prasina,Aegithalos_caudatus,Cettia_cetti,Horornis_vulcanius,Erythrocercus_mccallii,Sinosuthora_webbiana,Sylvia_borin,Sylvia_atricapilla,Pomatorhinus_ruficollis,Illadopsis_cleaveri,Leiothrix_lutea,Zosterops_hypoxanthus,Zosterops_lateralis,Sterrhoptilus_dennistouni,Pycnonotus_jocosus,Brachypodius_atriceps,Nicator_chloris,Tichodroma_muraria,Thryothorus_ludovicianus,Polioptila_caerulea,Certhia_familiaris,Certhia_brachydactyla,Sitta_europaea,Elachura_formosa,Cinclus_mexicanus,Buphagus_erythrorhynchus,Toxostoma_redivivum,Leucopsar_rothschildi,Sturnus_vulgaris,Rhabdornis_inornatus,Catharus_fuscescens,Ficedula_albicollis,Saxicola_maurus,Oenanthe_oenanthe,Erithacus_rubecula,Copsychus_sechellarum,Cercotrichas_coryphaeus,Regulus_satrapa,Phainopepla_nitens,Bombycilla_garrulus,Promerops_cafer,Dicaeum_eximium,Leptocoma_aspasia,Chloropsis_cyanopogon,Chloropsis_hardwickii,Peucedramus_taeniatus,Urocynchramus_pylzowi,Ploceus_nigricollis,Vidua_chalybeata,Vidua_macroura,Lonchura_striata,Taeniopygia_guttata,Prunella_fulvescens,Prunella_himalayana,Passer_domesticus,Hypocryptadius_cinnamomeus,Motacilla_alba,Hemignathus_wilsoni,Chlorodrepanis_virens,Serinus_canaria,Loxia_curvirostra,Loxia_leucoptera,Rhodinocichla_rosea,Calcarius_ornatus,Emberiza_fucata,Nesospiza_acunhae,Geospiza_fortis,Sporophila_hypoxantha,Pheucticus_melanocephalus,Cardinalis_cardinalis,Passerina_amoena,Quiscalus_mexicanus,Molothrus_ater,Agelaius_phoeniceus,Setophaga_coronata,Setophaga_kirtlandii,Zonotrichia_albicollis,Junco_hyemalis,Melospiza_melodia,Spizella_passerina,Irena_cyanogastra,Picathartes_gymnocephalus,Chaetops_frenatus,Drymodes_brunneopygia,Melanocharis_versteri,Cephalopterus_ornatus,Pachyramphus_minor,Onychorhynchus_coronatus,Oxyruncus_cristatus,Piprites_chloris,Neopipo_cinnamomea,Tachuris_rubrigastra,Tyrannus_savana,Mionectes_macconnelli,Lepidothrix_coronata,Manacus_manacus,Rhegmatorhina_hoffmannsi,Sakesphorus_luctuosus,Grallaria_varia,Scytalopus_superciliaris,Formicarius_rufipectus,Sclerurus_mexicanus,Furnarius_figulus,Campylorhamphus_procurvoides,Xiphorhynchus_elegans,Serilophus_lunatus,Neodrepanis_coruscans,Pitta_sordida,Sapayoa_aenigma,Calyptomena_viridis,Smithornis_capensis,Herpetotheres_cachinnans,Falco_cherrug,Falco_peregrinus,Fregata_magnificens,Sula_dactylatra,Anhinga_rufa,Anhinga_anhinga,Phalacrocorax_pelagicus,Phalacrocorax_carbo,Phalacrocorax_harrisi,Phalacrocorax_auritus,Phalacrocorax_brasilianus,Egretta_garzetta,Cochlearius_cochlearius,Scopus_umbretta,Pelecanus_crispus,Balaeniceps_rex,Nipponia_nippon,Mesembrinibis_cayennensis,Ciconia_maguari,Aptenodytes_forsteri,Pygoscelis_adeliae,Thalassarche_chlororhynchos,Oceanites_oceanicus,Fregetta_grallaria,Fulmarus_glacialis,Pelecanoides_urinatrix,Calonectris_borealis,Hydrobates_tethys,Gavia_stellata,Phaethon_lepturus,Eurypyga_helias,Rhynochetos_jubatus,Opisthocomus_hoazin,Charadrius_vociferus,Charadrius_alexandrinus,Ibidorhyncha_struthersii,Himantopus_himantopus,Burhinus_bistriatus,Pluvianellus_socialis,Chionis_minor,Pedionomus_torquatus,Thinocorus_orbignyianus,Jacana_jacana,Nycticryphes_semicollaris,Rostratula_benghalensis,Limosa_lapponica,Calidris_pugnax,Arenaria_interpres,Turnix_velox,Dromas_ardeola,Rhinoptilus_africanus,Glareola_pratincola,Rynchops_niger,Phaetusa_simplex,Chroicocephalus_maculipennis,Larus_smithsonianus,Rissa_tridactyla,Stercorarius_parasiticus,Cepphus_grylle,Alca_torda,Uria_lomvia,Uria_aalge,Psophia_crepitans,Grus_americana,Balearica_regulorum,Aramus_guarauna,Heliornis_fulica,Zapornia_atra,Atlantisia_rogersi,Chauna_torquata,Anser_cygnoid,Cairina_moschata,Asarcornis_scutulata,Anas_zonorhyncha,Anas_platyrhynchos,Anseranas_semipalmata,Alectura_lathami,Penelope_pileata,Numida_meleagris,Odontophorus_gujanensis,Callipepla_squamata,Colinus_virginianus,Gallus_gallus,Coturnix_japonica,Phasianus_colchicus,Meleagris_gallopavo,Tympanuchus_cupido,Dromaius_novaehollandiae,Casuarius_casuarius,Apteryx_australis,Apteryx_rowi,Apteryx_haastii,Apteryx_owenii,Nothocercus_nigrocapillus,Nothocercus_julius,Tinamus_guttatus,Crypturellus_soui,Crypturellus_cinnamomeus,Crypturellus_undulatus,Nothoprocta_perdicaria,Nothoprocta_ornata,Nothoprocta_pentlandii,Eudromia_elegans,Rhea_americana,Rhea_pennata,Struthio_camelus
+ALPHABET = ACGT
+NCATS = -1
+
+	User time (seconds): 29738.56
+	Percent of CPU this job got: 10515%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 4:45.46
+	Maximum resident set size (kbytes): 200352168
+-rw-rw-r-- 1 m8s001410 m8s001410  28M Jan  1 14:10 /publicfs01/fs1-m8/home/m8s001410/workspace/runs/m83_birds363_v12_4n1024c/validation/birds363_4d.bed
+-rw-rw-r-- 1 m8s001410 m8s001410  19K Jan  1 14:10 /publicfs01/fs1-m8/home/m8s001410/workspace/runs/m83_birds363_v12_4n1024c/validation/birds363_4d.nh
+-rw-rw-r-- 1 m8s001410 m8s001410 1.2G Jan  1 14:10 /publicfs01/fs1-m8/home/m8s001410/workspace/runs/m83_birds363_v12_4n1024c/validation/birds363_4d.ss
+Fri Jan  1 14:10:47 CST 2027
+
+=== [Step 2/5] Layer 3b: rabbit-hal4dExtract --conserved (genome-wide conserved 4D -> .ss) ===
+--- l3b_4d_cons summary ---
+NSEQS = 363
+LENGTH = 1370267
+TUPLE_SIZE = 1
+NTUPLES = 1024692
+NAMES = Podiceps_cristatus,Podilymbus_podiceps,Phoenicopterus_ruber,Mesitornis_unicolor,Syrrhaptes_paradoxus,Pterocles_gutturalis,Pterocles_burchelli,Columbina_picui,Patagioenas_fasciata,Columba_livia,Alopecoenas_beccarii,Caloenas_nicobarica,Steatornis_caripensis,Nyctibius_grandis,Nyctibius_bracteatus,Podargus_strigoides,Aegotheles_bennettii,Chaetura_pelagica,Hemiprocne_comata,Oreotrochilus_melanogaster,Calypte_anna,Chordeiles_acutipennis,Antrostomus_carolinensis,Nyctiprogne_leucopyga,Tauraco_erythrolophus,Corythaixoides_concolor,Corythaeola_cristata,Lophotis_ruficrista,Chlamydotis_macqueenii,Ardeotis_kori,Crotophaga_sulcirostris,Geococcyx_californianus,Centropus_bengalensis,Centropus_unirufus,Ceuthmochares_aereus,Piaya_cayana,Cuculus_canorus,Leptosomus_discolor,Rhinopomastus_cyanomelas,Upupa_epops,Buceros_rhinoceros,Bucorvus_abyssinicus,Merops_nubicus,Eurystomus_gularis,Brachypteracias_leptosomus,Todus_mexicanus,Ceyx_cyanopectus,Chloroceryle_aenea,Halcyon_senegalensis,Baryphthengus_martii,Bucco_capensis,Galbula_dea,Picoides_pubescens,Indicator_maculatus,Psilopogon_haemacephalus,Eubucco_bourcierii,Ramphastos_sulfuratus,Semnornis_frantzii,Tricholaema_leucomelas,Trogon_melanurus,Apaloderma_vittatum,Urocolius_indicus,Colius_striatus,Tyto_alba,Strix_occidentalis,Ciccaba_nigrolineata,Glaucidium_brasilianum,Cathartes_aura,Sagittarius_serpentarius,Pandion_haliaetus,Circaetus_pectoralis,Haliaeetus_albicilla,Haliaeetus_leucocephalus,Spizaetus_tyrannus,Aquila_chrysaetos,Cariama_cristata,Chunga_burmeisteri,Nestor_notabilis,Melopsittacus_undulatus,Agapornis_roseicollis,Amazona_guildingii,Probosciger_aterrimus,Eolophus_roseicapillus,Acanthisitta_chloris,Atrichornis_clamosus,Menura_novaehollandiae,Ptilonorhynchus_violaceus,Climacteris_rufus,Malurus_elegans,Dasyornis_broadbenti,Origma_solitaria,Pardalotus_punctatus,Grantiella_picta,Pomatostomus_ruficeps,Orthonyx_spaldingii,Ptilorrhoa_leucosticta,Mohoua_ochrocephala,Daphoenositta_chrysoptera,Eulacestoma_nigropectus,Oreocharis_arfaki,Pteruthius_melanotis,Vireo_altiloquus,Erpornis_zantholeuca,Oriolus_oriolus,Pachycephala_philippinensis,Falcunculus_frontatus,Aleadryas_rufinucha,Chaetorhynchus_papuensis,Rhipidura_dahli,Dicrurus_megarhynchus,Struthidea_cinerea,Aphelocoma_coerulescens,Corvus_moneduloides,Corvus_brachyrhynchos,Corvus_cornix,Lanius_ludovicianus,Ifrita_kowaldi,Paradisaea_raggiana,Myiagra_hebetior,Machaerirhynchus_nigripectus,Rhagologus_leucostigma,Dryoscopus_gambensis,Dyaphorophyia_castanea,Mystacornis_crossleyi,Gymnorhina_tibicen,Edolisoma_coerulescens,Cnemophilus_loriae,Notiomystis_cincta,Callaeas_wilsoni,Anthoscopus_minutus,Poecile_atricapillus,Pseudopodoces_humilis,Parus_major,Panurus_biarmicus,Alaudala_cheleensis,Sylvietta_virens,Cisticola_juncidis,Hippolais_icterina,Acrocephalus_arundinaceus,Oxylabes_madagascariensis,Donacobius_atricapilla,Locustella_ochotensis,Hirundo_rustica,Phylloscopus_trochilus,Rhadina_sibilatrix,Hylia_prasina,Aegithalos_caudatus,Cettia_cetti,Horornis_vulcanius,Erythrocercus_mccallii,Sinosuthora_webbiana,Sylvia_borin,Sylvia_atricapilla,Pomatorhinus_ruficollis,Illadopsis_cleaveri,Leiothrix_lutea,Zosterops_hypoxanthus,Zosterops_lateralis,Sterrhoptilus_dennistouni,Pycnonotus_jocosus,Brachypodius_atriceps,Nicator_chloris,Tichodroma_muraria,Thryothorus_ludovicianus,Polioptila_caerulea,Certhia_familiaris,Certhia_brachydactyla,Sitta_europaea,Elachura_formosa,Cinclus_mexicanus,Buphagus_erythrorhynchus,Toxostoma_redivivum,Leucopsar_rothschildi,Sturnus_vulgaris,Rhabdornis_inornatus,Catharus_fuscescens,Ficedula_albicollis,Saxicola_maurus,Oenanthe_oenanthe,Erithacus_rubecula,Copsychus_sechellarum,Cercotrichas_coryphaeus,Regulus_satrapa,Phainopepla_nitens,Bombycilla_garrulus,Promerops_cafer,Dicaeum_eximium,Leptocoma_aspasia,Chloropsis_cyanopogon,Chloropsis_hardwickii,Peucedramus_taeniatus,Urocynchramus_pylzowi,Ploceus_nigricollis,Vidua_chalybeata,Vidua_macroura,Lonchura_striata,Taeniopygia_guttata,Prunella_fulvescens,Prunella_himalayana,Passer_domesticus,Hypocryptadius_cinnamomeus,Motacilla_alba,Hemignathus_wilsoni,Chlorodrepanis_virens,Serinus_canaria,Loxia_curvirostra,Loxia_leucoptera,Rhodinocichla_rosea,Calcarius_ornatus,Emberiza_fucata,Nesospiza_acunhae,Geospiza_fortis,Sporophila_hypoxantha,Pheucticus_melanocephalus,Cardinalis_cardinalis,Passerina_amoena,Quiscalus_mexicanus,Molothrus_ater,Agelaius_phoeniceus,Setophaga_coronata,Setophaga_kirtlandii,Zonotrichia_albicollis,Junco_hyemalis,Melospiza_melodia,Spizella_passerina,Irena_cyanogastra,Picathartes_gymnocephalus,Chaetops_frenatus,Drymodes_brunneopygia,Melanocharis_versteri,Cephalopterus_ornatus,Pachyramphus_minor,Onychorhynchus_coronatus,Oxyruncus_cristatus,Piprites_chloris,Neopipo_cinnamomea,Tachuris_rubrigastra,Tyrannus_savana,Mionectes_macconnelli,Lepidothrix_coronata,Manacus_manacus,Rhegmatorhina_hoffmannsi,Sakesphorus_luctuosus,Grallaria_varia,Scytalopus_superciliaris,Formicarius_rufipectus,Sclerurus_mexicanus,Furnarius_figulus,Campylorhamphus_procurvoides,Xiphorhynchus_elegans,Serilophus_lunatus,Neodrepanis_coruscans,Pitta_sordida,Sapayoa_aenigma,Calyptomena_viridis,Smithornis_capensis,Herpetotheres_cachinnans,Falco_cherrug,Falco_peregrinus,Fregata_magnificens,Sula_dactylatra,Anhinga_rufa,Anhinga_anhinga,Phalacrocorax_pelagicus,Phalacrocorax_carbo,Phalacrocorax_harrisi,Phalacrocorax_auritus,Phalacrocorax_brasilianus,Egretta_garzetta,Cochlearius_cochlearius,Scopus_umbretta,Pelecanus_crispus,Balaeniceps_rex,Nipponia_nippon,Mesembrinibis_cayennensis,Ciconia_maguari,Aptenodytes_forsteri,Pygoscelis_adeliae,Thalassarche_chlororhynchos,Oceanites_oceanicus,Fregetta_grallaria,Fulmarus_glacialis,Pelecanoides_urinatrix,Calonectris_borealis,Hydrobates_tethys,Gavia_stellata,Phaethon_lepturus,Eurypyga_helias,Rhynochetos_jubatus,Opisthocomus_hoazin,Charadrius_vociferus,Charadrius_alexandrinus,Ibidorhyncha_struthersii,Himantopus_himantopus,Burhinus_bistriatus,Pluvianellus_socialis,Chionis_minor,Pedionomus_torquatus,Thinocorus_orbignyianus,Jacana_jacana,Nycticryphes_semicollaris,Rostratula_benghalensis,Limosa_lapponica,Calidris_pugnax,Arenaria_interpres,Turnix_velox,Dromas_ardeola,Rhinoptilus_africanus,Glareola_pratincola,Rynchops_niger,Phaetusa_simplex,Chroicocephalus_maculipennis,Larus_smithsonianus,Rissa_tridactyla,Stercorarius_parasiticus,Cepphus_grylle,Alca_torda,Uria_lomvia,Uria_aalge,Psophia_crepitans,Grus_americana,Balearica_regulorum,Aramus_guarauna,Heliornis_fulica,Zapornia_atra,Atlantisia_rogersi,Chauna_torquata,Anser_cygnoid,Cairina_moschata,Asarcornis_scutulata,Anas_zonorhyncha,Anas_platyrhynchos,Anseranas_semipalmata,Alectura_lathami,Penelope_pileata,Numida_meleagris,Odontophorus_gujanensis,Callipepla_squamata,Colinus_virginianus,Gallus_gallus,Coturnix_japonica,Phasianus_colchicus,Meleagris_gallopavo,Tympanuchus_cupido,Dromaius_novaehollandiae,Casuarius_casuarius,Apteryx_australis,Apteryx_rowi,Apteryx_haastii,Apteryx_owenii,Nothocercus_nigrocapillus,Nothocercus_julius,Tinamus_guttatus,Crypturellus_soui,Crypturellus_cinnamomeus,Crypturellus_undulatus,Nothoprocta_perdicaria,Nothoprocta_ornata,Nothoprocta_pentlandii,Eudromia_elegans,Rhea_americana,Rhea_pennata,Struthio_camelus
+ALPHABET = ACGT
+NCATS = -1
+
+	User time (seconds): 82774.72
+	Percent of CPU this job got: 12098%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 11:28.17
+	Maximum resident set size (kbytes): 199488392
+-rw-rw-r-- 1 m8s001410 m8s001410  11M Jan  1 14:22 /publicfs01/fs1-m8/home/m8s001410/workspace/runs/m83_birds363_v12_4n1024c/validation/birds363_4d_cons.bed
+-rw-rw-r-- 1 m8s001410 m8s001410 365M Jan  1 14:22 /publicfs01/fs1-m8/home/m8s001410/workspace/runs/m83_birds363_v12_4n1024c/validation/birds363_4d_cons.ss
+Fri Jan  1 14:22:25 CST 2027
+
+=== [Step 3/5] Layer 4: rabbit-halPhyloP (full chr28 4.74 Mbp, single-base --step 1) ===
+--- l4_chr28_phylop summary ---
+	User time (seconds): 23589.52
+	Percent of CPU this job got: 8914%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 4:27.67
+	Maximum resident set size (kbytes): 200143740
+-rw-rw-r-- 1 m8s001410 m8s001410 9.5M Jan  1 14:26 /publicfs01/fs1-m8/home/m8s001410/workspace/runs/m83_birds363_v12_4n1024c/validation/our_chr28_phylop.wig.gz
+fixedStep chrom=chr28 start=1 step=1
+0.000
+0.000
+0.000
+0.000
+0.000
+0.000
+0.000
+0.000
+0.000
+Fri Jan  1 14:26:53 CST 2027
+
+=== [Step 4/5] Layer 2: rabbit-cactus-hal2maf (full chr28 4.74 Mbp, --noAncestors --outType norm) ===
+--- l2_chr28_maf summary ---
+	User time (seconds): 13467.53
+	Percent of CPU this job got: 2650%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 8:35.15
+	Maximum resident set size (kbytes): 266397376
+-rw-rw-r-- 1 m8s001410 m8s001410 1.2G Jan  1 14:35 /publicfs01/fs1-m8/home/m8s001410/workspace/runs/m83_birds363_v12_4n1024c/validation/our_chr28.maf.gz
+[rabbit-cactus-hal2maf] Exported 47 chunks from /publicfs01/fs1-m8/home/m8s001410/workspace/runs/m83_birds363_v12_4n1024c/shards to /publicfs01/fs1-m8/home/m8s001410/workspace/runs/m83_birds363_v12_4n1024c/validation/our_chr28.maf.gz using 64 OpenMP threads.
+Fri Jan  1 14:35:28 CST 2027
+
+=== [Step 5/5] Layer 2 Stats Extraction on compute node ===
+{
+  "source": "/publicfs01/fs1-m8/home/m8s001410/workspace/runs/m83_birds363_v12_4n1024c/validation/our_chr28.maf.gz",
+  "chr_len": 4742627,
+  "total_blocks": 142518,
+  "elapsed_s": 44.76,
+  "categories": {
+    "intergenic": {
+      "total_bp": 2699190,
+      "aligned_bp": 2667513,
+      "aligned_pct": 98.83,
+      "mean_depth_all_bp": 244.1,
+      "mean_depth_aligned_bp": 247.0
+    },
+    "intron": {
+      "total_bp": 1665875,
+      "aligned_bp": 1660104,
+      "aligned_pct": 99.65,
+      "mean_depth_all_bp": 273.9,
+      "mean_depth_aligned_bp": 274.9
+    },
+    "utr": {
+      "total_bp": 0,
+      "aligned_bp": 0,
+      "aligned_pct": 0.0,
+      "mean_depth_all_bp": 0.0,
+      "mean_depth_aligned_bp": 0.0
+    },
+    "cds": {
+      "total_bp": 377562,
+      "aligned_bp": 373825,
+      "aligned_pct": 99.01,
+      "mean_depth_all_bp": 318.6,
+      "mean_depth_aligned_bp": 321.7
+    }
+  },
+  "rep_species_block_span_bp": {
+    "Gallus_gallus": 4701442,
+    "Coturnix_japonica": 3859614,
+    "Meleagris_gallopavo": 4373552,
+    "Anas_platyrhynchos": 3941437,
+    "Taeniopygia_guttata": 2864897,
+    "Aquila_chrysaetos": 3984993,
+    "Aptenodytes_forsteri": 3895212,
+    "Struthio_camelus": 3651209
+  }
+}
+-rw-rw-r-- 1 m8s001410 m8s001410 387K Jan  1 14:36 /publicfs01/fs1-m8/home/m8s001410/workspace/runs/m83_birds363_v12_4n1024c/validation/our_chr28_cov.bin.gz
+-rw-rw-r-- 1 m8s001410 m8s001410 1.2K Jan  1 14:36 /publicfs01/fs1-m8/home/m8s001410/workspace/runs/m83_birds363_v12_4n1024c/validation/our_chr28_stats.json
+Fri Jan  1 14:36:13 CST 2027
+=== ALL 5 STEPS COMPLETED SUCCESSFULLY ===

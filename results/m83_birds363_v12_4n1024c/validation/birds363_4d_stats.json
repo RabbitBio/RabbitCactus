@@ -1,0 +1,91 @@
+{
+  "nseqs": 363,
+  "header_length": 3859106,
+  "counted_sites": 3859106,
+  "ntuples": 3321965,
+  "mean_species_per_4d_site": 284.63,
+  "frac_sites_ge200_species": 0.7973,
+  "frac_sites_ge300_species": 0.7525,
+  "global_4d_gc_pct": 51.69,
+  "zero_coverage_species": 0,
+  "min_species_coverage": [
+    {
+      "species": "Neodrepanis_coruscans",
+      "cov_pct": 65.45,
+      "gc_pct": 53.93
+    },
+    {
+      "species": "Oxylabes_madagascariensis",
+      "cov_pct": 65.99,
+      "gc_pct": 55.42
+    },
+    {
+      "species": "Spizella_passerina",
+      "cov_pct": 66.49,
+      "gc_pct": 55.14
+    },
+    {
+      "species": "Anhinga_rufa",
+      "cov_pct": 67.51,
+      "gc_pct": 51.61
+    },
+    {
+      "species": "Todus_mexicanus",
+      "cov_pct": 68.64,
+      "gc_pct": 55.13
+    },
+    {
+      "species": "Tichodroma_muraria",
+      "cov_pct": 68.98,
+      "gc_pct": 56.22
+    },
+    {
+      "species": "Limosa_lapponica",
+      "cov_pct": 69.78,
+      "gc_pct": 51.04
+    },
+    {
+      "species": "Panurus_biarmicus",
+      "cov_pct": 70.38,
+      "gc_pct": 55.16
+    },
+    {
+      "species": "Hypocryptadius_cinnamomeus",
+      "cov_pct": 70.65,
+      "gc_pct": 55.46
+    },
+    {
+      "species": "Sporophila_hypoxantha",
+      "cov_pct": 70.78,
+      "gc_pct": 54.37
+    }
+  ],
+  "median_species_coverage_pct": 78.49,
+  "max_species_coverage": [
+    {
+      "species": "Tympanuchus_cupido",
+      "cov_pct": 90.37,
+      "gc_pct": 51.34
+    },
+    {
+      "species": "Numida_meleagris",
+      "cov_pct": 91.14,
+      "gc_pct": 52.45
+    },
+    {
+      "species": "Coturnix_japonica",
+      "cov_pct": 91.68,
+      "gc_pct": 50.87
+    },
+    {
+      "species": "Phasianus_colchicus",
+      "cov_pct": 91.86,
+      "gc_pct": 50.64
+    },
+    {
+      "species": "Gallus_gallus",
+      "cov_pct": 100.0,
+      "gc_pct": 52.67
+    }
+  ]
+}

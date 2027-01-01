@@ -1,0 +1,134 @@
+{
+  "chr_len": 4742627,
+  "depth_pearson_r_all_bp": 0.57439,
+  "depth_pearson_r_both_aligned": 0.78404,
+  "depth_mae_all_bp": 73.77,
+  "depth_mae_both_aligned": 41.65,
+  "ours_categories": {
+    "intergenic": {
+      "total_bp": 2699190,
+      "aligned_bp": 2667513,
+      "aligned_pct": 98.83,
+      "mean_depth_all_bp": 244.1,
+      "mean_depth_aligned_bp": 247.0
+    },
+    "intron": {
+      "total_bp": 1665875,
+      "aligned_bp": 1660104,
+      "aligned_pct": 99.65,
+      "mean_depth_all_bp": 273.9,
+      "mean_depth_aligned_bp": 274.9
+    },
+    "utr": {
+      "total_bp": 0,
+      "aligned_bp": 0,
+      "aligned_pct": 0.0,
+      "mean_depth_all_bp": 0.0,
+      "mean_depth_aligned_bp": 0.0
+    },
+    "cds": {
+      "total_bp": 377562,
+      "aligned_bp": 373825,
+      "aligned_pct": 99.01,
+      "mean_depth_all_bp": 318.6,
+      "mean_depth_aligned_bp": 321.7
+    }
+  },
+  "official_categories": {
+    "intergenic": {
+      "total_bp": 2699190,
+      "aligned_bp": 2371309,
+      "aligned_pct": 87.85,
+      "mean_depth_all_bp": 193.4,
+      "mean_depth_aligned_bp": 220.1
+    },
+    "intron": {
+      "total_bp": 1665875,
+      "aligned_bp": 1455341,
+      "aligned_pct": 87.36,
+      "mean_depth_all_bp": 215.9,
+      "mean_depth_aligned_bp": 247.1
+    },
+    "cds": {
+      "total_bp": 377562,
+      "aligned_bp": 315977,
+      "aligned_pct": 83.69,
+      "mean_depth_all_bp": 269.6,
+      "mean_depth_aligned_bp": 322.2
+    }
+  },
+  "pairwise_coordinate_overlap": {
+    "Gallus_gallus": {
+      "our_bp": 4701442,
+      "off_bp": 4142627,
+      "ratio_our_vs_off": 1.1349,
+      "intersection_bp": 4102325,
+      "precision": 0.8726,
+      "recall": 0.9903,
+      "jaccard": 0.8652
+    },
+    "Coturnix_japonica": {
+      "our_bp": 3859614,
+      "off_bp": 3033529,
+      "ratio_our_vs_off": 1.2723,
+      "intersection_bp": 2996582,
+      "precision": 0.7764,
+      "recall": 0.9878,
+      "jaccard": 0.769
+    },
+    "Meleagris_gallopavo": {
+      "our_bp": 4373552,
+      "off_bp": 3723214,
+      "ratio_our_vs_off": 1.1747,
+      "intersection_bp": 3637654,
+      "precision": 0.8317,
+      "recall": 0.977,
+      "jaccard": 0.8158
+    },
+    "Anas_platyrhynchos": {
+      "our_bp": 3941437,
+      "off_bp": 3162560,
+      "ratio_our_vs_off": 1.2463,
+      "intersection_bp": 3060912,
+      "precision": 0.7766,
+      "recall": 0.9679,
+      "jaccard": 0.7571
+    },
+    "Taeniopygia_guttata": {
+      "our_bp": 2864897,
+      "off_bp": 2226869,
+      "ratio_our_vs_off": 1.2865,
+      "intersection_bp": 2039201,
+      "precision": 0.7118,
+      "recall": 0.9157,
+      "jaccard": 0.668
+    },
+    "Aquila_chrysaetos": {
+      "our_bp": 3984993,
+      "off_bp": 3177119,
+      "ratio_our_vs_off": 1.2543,
+      "intersection_bp": 3088363,
+      "precision": 0.775,
+      "recall": 0.9721,
+      "jaccard": 0.7581
+    },
+    "Aptenodytes_forsteri": {
+      "our_bp": 3895212,
+      "off_bp": 3162839,
+      "ratio_our_vs_off": 1.2316,
+      "intersection_bp": 3051759,
+      "precision": 0.7835,
+      "recall": 0.9649,
+      "jaccard": 0.7617
+    },
+    "Struthio_camelus": {
+      "our_bp": 3651209,
+      "off_bp": 2897920,
+      "ratio_our_vs_off": 1.2599,
+      "intersection_bp": 2815252,
+      "precision": 0.771,
+      "recall": 0.9715,
+      "jaccard": 0.754
+    }
+  }
+}

@@ -1,0 +1,23 @@
+	Command being timed: "mpirun -np 8 --map-by ppr:2:node:PE=128 --bind-to core -x PATH -x LD_LIBRARY_PATH -x RC_CONS_TIMING -x RC_MPI_DIST_BAR -x RC_MPI_LOCAL_TMP -x UCX_IB_FORK_INIT -x IBV_FORK_SAFE -x RDMAV_FORK_SAFE /publicfs01/fs1-m8/home/m8s001410/workspace/rabbit-cactus/bin/rabbit-cactus-mpi /publicfs01/fs1-m8/home/m8s001410/workspace/runs/m83_birds363_v12_4n1024c/work/js-align /publicfs01/fs1-m8/home/m8s001410/workspace/data/birds363/birds363.txt --workDir /publicfs01/fs1-m8/home/m8s001410/workspace/runs/m83_birds363_v12_4n1024c/work --shardSubtrees /publicfs01/fs1-m8/home/m8s001410/workspace/runs/m83_birds363_v12_4n1024c/shards --noMonolithicHal --resume --maxCores 256 --consCores 128 --validate --logFile /publicfs01/fs1-m8/home/m8s001410/workspace/runs/m83_birds363_v12_4n1024c/01_align_mpi.log"
+	User time (seconds): 4697123.04
+	System time (seconds): 21825.85
+	Percent of CPU this job got: 15490%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 8:27:44
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 90702732
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 8794
+	Minor (reclaiming a frame) page faults: 1094255365
+	Voluntary context switches: 779735625
+	Involuntary context switches: 136185844
+	Swaps: 0
+	File system inputs: 263616
+	File system outputs: 0
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0
