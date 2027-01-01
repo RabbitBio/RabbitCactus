@@ -66,7 +66,9 @@ CHAL_CORE_OBJS := \
     chal_io.o \
     chal_c2h_builder.o \
     chal_maf_export.o \
-    chal_taffy_bridge.o
+    chal_taffy_bridge.o \
+    chal_4d_extract.o \
+    chal_phylop.o
 
 TAFFY_CORE_SRCS := \
     taffy/impl/alignment_block.c \
@@ -90,7 +92,7 @@ TAFFY_CORE_SRCS := \
 
 TAFFY_CORE_OBJS := $(TAFFY_CORE_SRCS:.c=.o)
 
-HEADERS := chal_format.h chal_cli.h chal_maf_export.h chal_taffy_bridge.h
+HEADERS := chal_format.h chal_cli.h chal_maf_export.h chal_taffy_bridge.h chal_4d_extract.h chal_phylop.h
 
 BINS := \
     rabbit-halAppendCactusSubtree \
@@ -99,6 +101,8 @@ BINS := \
     rabbit-halSetMetadata \
     rabbit-hal2fasta \
     rabbit-hal2maf \
+    rabbit-hal4dExtract \
+    rabbit-halPhyloP \
     rabbit-taffy \
     rabbit-cactus-hal2maf \
     chal2hal
@@ -134,6 +138,12 @@ rabbit-hal2fasta: hal2fasta_main.o librc_chal.a
 
 rabbit-hal2maf: hal2maf_main.o librc_chal.a
 	$(CXX) $(CXXFLAGS) hal2maf_main.o librc_chal.a -o $@ $(LDFLAGS) $(VENDOR_LIBS)
+
+rabbit-hal4dExtract: hal4dExtract_main.o librc_chal.a
+	$(CXX) $(CXXFLAGS) hal4dExtract_main.o librc_chal.a -o $@ $(LDFLAGS) $(VENDOR_LIBS)
+
+rabbit-halPhyloP: halPhyloP_main.o librc_chal.a
+	$(CXX) $(CXXFLAGS) halPhyloP_main.o librc_chal.a -o $@ $(LDFLAGS) $(VENDOR_LIBS)
 
 rabbit-taffy: taffy_main.o librc_chal.a
 	$(CXX) $(CXXFLAGS) taffy_main.o librc_chal.a -o $@ $(LDFLAGS) $(VENDOR_LIBS)

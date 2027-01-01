@@ -100,7 +100,7 @@ STATIC_LIBS := \
 
 all: librc_engine.a rabbit-cactus
 
-mpi: all rabbit-cactus-mpi rabbit-cactus-hal2maf-mpi
+mpi: all rabbit-cactus-mpi rabbit-cactus-hal2maf-mpi rabbit-cactus-phylop-mpi
 
 ENGINE_HEADERS := $(wildcard *.h ../../include/*.h ../chal/*.h)
 
@@ -125,6 +125,9 @@ rc_cactus_mpi_main.o: rc_cactus_mpi_main.cpp $(ENGINE_HEADERS)
 cactus_hal2maf_mpi_main.o: ../chal/cactus_hal2maf_mpi_main.cpp $(ENGINE_HEADERS)
 	$(MPICXX) $(CXXFLAGS) $(INCLUDES) -c $< -o $@
 
+cactus_phylop_mpi_main.o: ../chal/cactus_phylop_mpi_main.cpp $(ENGINE_HEADERS)
+	$(MPICXX) $(CXXFLAGS) $(INCLUDES) -c $< -o $@
+
 librc_engine.a: $(OBJS)
 	rm -f $@
 	$(AR) rcs $@ $(OBJS)
@@ -135,8 +138,18 @@ rabbit-cactus: rc_cactus_main.o $(STATIC_LIBS)
 rabbit-cactus-mpi: rc_cactus_mpi_main.o $(MPI_OBJS) $(STATIC_LIBS)
 	$(MPICXX) $(CXXFLAGS) rc_cactus_mpi_main.o $(MPI_OBJS) -Wl,--start-group $(STATIC_LIBS) -Wl,--end-group $(ZLIB_LIBS) $(CUDA_LIBS) -lpthread -lm -o $@ -fopenmp $(EXTRA_LDFLAGS)
 
-rabbit-cactus-hal2maf-mpi: cactus_hal2maf_mpi_main.o rc_mpi_transport.o
-	$(MPICXX) $(CXXFLAGS) cactus_hal2maf_mpi_main.o rc_mpi_transport.o -Wl,--start-group ../chal/librc_chal.a $(CONS_LIBDIR)/libabpoa.a $(CONS_LIBDIR)/sonLib.a ../../deps/zstd/libzstd.a ../../deps/libdeflate/libdeflate.a -Wl,--end-group $(ZLIB_LIBS) -lpthread -lm -o $@ -fopenmp $(EXTRA_LDFLAGS)
+CHAL_MPI_LIBS := \
+	../chal/librc_chal.a \
+	$(CONS_LIBDIR)/libabpoa.a \
+	$(CONS_LIBDIR)/sonLib.a \
+	../../deps/zstd/libzstd.a \
+	../../deps/libdeflate/libdeflate.a
+
+rabbit-cactus-hal2maf-mpi: cactus_hal2maf_mpi_main.o rc_mpi_transport.o $(CHAL_MPI_LIBS)
+	$(MPICXX) $(CXXFLAGS) cactus_hal2maf_mpi_main.o rc_mpi_transport.o -Wl,--start-group $(CHAL_MPI_LIBS) -Wl,--end-group $(ZLIB_LIBS) -lpthread -lm -o $@ -fopenmp $(EXTRA_LDFLAGS)
+
+rabbit-cactus-phylop-mpi: cactus_phylop_mpi_main.o rc_mpi_transport.o $(CHAL_MPI_LIBS)
+	$(MPICXX) $(CXXFLAGS) cactus_phylop_mpi_main.o rc_mpi_transport.o -Wl,--start-group $(CHAL_MPI_LIBS) -Wl,--end-group $(ZLIB_LIBS) -lpthread -lm -o $@ -fopenmp $(EXTRA_LDFLAGS)
 
 clean:
-	rm -f $(OBJS) $(MPI_OBJS) rc_cactus_main.o rc_cactus_mpi_main.o cactus_hal2maf_mpi_main.o librc_engine.a rabbit-cactus rabbit-cactus-mpi rabbit-cactus-hal2maf-mpi
+	rm -f $(OBJS) $(MPI_OBJS) rc_cactus_main.o rc_cactus_mpi_main.o cactus_hal2maf_mpi_main.o cactus_phylop_mpi_main.o librc_engine.a rabbit-cactus rabbit-cactus-mpi rabbit-cactus-hal2maf-mpi rabbit-cactus-phylop-mpi

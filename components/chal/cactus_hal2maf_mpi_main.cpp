@@ -415,6 +415,80 @@ int main(int argc, char **argv) {
             if (cnt == 0) return;
 
             std::vector<std::vector<uint8_t>> localParts(cnt);
+            if (batchExporter.isCladeBatchedMode()) {
+                const int64_t maxWaveBp = 6000000;
+                size_t wBase = 0;
+                while (wBase < cnt) {
+                    size_t wEnd = wBase;
+                    int64_t waveBp = 0;
+                    while (wEnd < cnt) {
+                        const ChunkRange &cr = chunks[sliceBeg + wEnd];
+                        const int64_t cLen = cr.end - cr.start;
+                        if (wEnd > wBase && waveBp + cLen > maxWaveBp) break;
+                        waveBp += cLen;
+                        ++wEnd;
+                    }
+                    const size_t wCnt = wEnd - wBase;
+                    std::vector<MafChunkSpec> specs(wCnt);
+                    for (size_t i = 0; i < wCnt; ++i) {
+                        const ChunkRange &cr = chunks[sliceBeg + wBase + i];
+                        specs[i] = MafChunkSpec{cr.seqName, cr.start, static_cast<hal_size_t>(cr.end - cr.start)};
+                    }
+                    std::vector<std::vector<char>> waveRawMafs;
+                    batchExporter.exportChunksWaveCladeBatched(specs.data(), wCnt, threadsPerRank, waveRawMafs);
+
+                    const int normT = std::max(1, std::min(threadsPerRank, static_cast<int>(wCnt)));
+                    #pragma omp parallel num_threads(normT) if (normT > 1)
+                    {
+                        std::vector<char> normMaf;
+                        #pragma omp for schedule(dynamic, 1)
+                        for (size_t i = 0; i < wCnt; ++i) {
+                            const size_t loc = wBase + i;
+                            const size_t ci = sliceBeg + loc;
+                            const size_t relCi = ci - headerBaseCi;
+                            std::vector<char> &rawMaf = waveRawMafs[i];
+                            if (outType == "raw") {
+                                const char *p   = rawMaf.data();
+                                const char *end = p + rawMaf.size();
+                                if (relCi > 0) {
+                                    while (p < end) {
+                                        const char *nl = static_cast<const char *>(
+                                            std::memchr(p, '\n', static_cast<size_t>(end - p)));
+                                        const char *next = nl ? (nl + 1) : end;
+                                        if (p[0] != '#') break;
+                                        p = next;
+                                    }
+                                }
+                                size_t rem = static_cast<size_t>(end - p);
+                                if (gzipOut) {
+                                    compressBgzfBlocks(p, rem, 6, localParts[loc]);
+                                } else {
+                                    localParts[loc].assign(reinterpret_cast<const uint8_t *>(p),
+                                                           reinterpret_cast<const uint8_t *>(end));
+                                }
+                            } else {
+                                MafNormOptions normOpts;
+                                normOpts.maxBlockLengthToMerge = maxBlockMerge;
+                                normOpts.maxGapLength          = maxGapLen;
+                                normOpts.fractionSharedRows    = fracSharedRows;
+                                normOpts.filterGapCausingDupes = filterGapDupes;
+                                normOpts.emitHeader            = ((static_cast<int64_t>(relCi) % sliceEffBatchSize) == 0);
+
+                                normalizeAndSortMafChunkInMemory(aln, rawMaf.data(), rawMaf.size(),
+                                                                 genomeList, normOpts, normMaf);
+                                if (gzipOut) {
+                                    compressBgzfBlocks(normMaf.data(), normMaf.size(), 6, localParts[loc]);
+                                } else {
+                                    localParts[loc].assign(reinterpret_cast<const uint8_t *>(normMaf.data()),
+                                                           reinterpret_cast<const uint8_t *>(normMaf.data() + normMaf.size()));
+                                }
+                            }
+                            std::vector<char>().swap(rawMaf);
+                        }
+                    }
+                    wBase = wEnd;
+                }
+            } else {
             const size_t waveSize = batchExporter.isStreamingMode()
                 ? std::max<size_t>(1, static_cast<size_t>(threadsPerRank) * 2)
                 : std::max<size_t>(1, cnt);
@@ -474,6 +548,7 @@ int main(int argc, char **argv) {
                 if (batchExporter.isStreamingMode()) {
                     batchExporter.evictStreamingCachesIfNeeded();
                 }
+            }
             }
 
             size_t sumBytes = 0;

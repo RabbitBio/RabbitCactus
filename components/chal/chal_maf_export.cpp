@@ -71,8 +71,11 @@ struct MafContext {
     std::vector<std::vector<uint32_t>> genomeSeqToSortKey; // [gIdx][seqIdx] -> sortKey
     hal_index_t effectiveMaxBlockLen = 1000;
 
-    // On-demand / streaming shard state (Phase 2.2: true bounded LRU cache < 32 GiB!)
+    // On-demand / streaming shard state (Phase 2.2: true bounded LRU cache + B10K clade-batched streaming!)
     bool streamingShards = false;
+    bool cladeBatchedMode = false;
+    std::vector<uint8_t> spineMask;
+    std::vector<CladeBatch> cladeBatches;
     uint64_t dnaCacheBudgetBytes = 8ULL << 30;
     uint64_t segCacheBudgetBytes = 24ULL << 30;
     mutable std::atomic<uint64_t> loadedDnaBytes{0};
@@ -89,7 +92,7 @@ struct MafContext {
         effectiveMaxBlockLen = (opts.maxBlockLen <= 0) ? std::numeric_limits<hal_index_t>::max() : opts.maxBlockLen;
     }
 
-    inline void ensureGenomeSegs(int32_t gIdx) const {
+    inline void ensureGenomeSegs(int32_t gIdx, int numThreads = 1) const {
         const size_t idx = static_cast<size_t>(gIdx);
         if (__builtin_expect(segState[idx].load(std::memory_order_acquire) == 2, 1)) {
             if (streamingShards) {
@@ -99,13 +102,60 @@ struct MafContext {
         }
         std::lock_guard<std::mutex> lk(segLocks[idx & 63u]);
         if (segState[idx].load(std::memory_order_relaxed) != 2) {
-            aln.loadGenomeTop(gIdx, 1);
-            aln.loadGenomeBot(gIdx, 1);
+            aln.loadGenomeTop(gIdx, numThreads);
+            aln.loadGenomeBot(gIdx, numThreads);
             const ChalGenome &g = aln.genomes[idx];
             loadedSegBytes.fetch_add(g.topBlob.rawSize + g.botBlob.rawSize, std::memory_order_relaxed);
             segLastTick[idx].store(accessTick.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
             segState[idx].store(2, std::memory_order_release);
         }
+    }
+
+    void preloadCladeBatch(const CladeBatch &batch, int numThreads) const {
+        const size_t nGen = aln.genomes.size();
+        for (size_t i = 0; i < nGen; ++i) {
+            if (batch.scopeMask[i]) {
+                ensureGenomeSegs(static_cast<int32_t>(i), numThreads);
+            }
+            if (batch.targetMask[i] && emitMask[i]) {
+                ensureGenomeDna(static_cast<int32_t>(i), numThreads);
+            }
+        }
+    }
+
+    void evictNonSpineGenomes() const {
+        const size_t nGen = aln.genomes.size();
+        bool evictedAny = false;
+        for (size_t i = 0; i < nGen; ++i) {
+            const bool dropDna = (static_cast<int32_t>(i) != refGenomeIdx) &&
+                                 (dnaState[i].load(std::memory_order_relaxed) == 2);
+            const bool dropSeg = (!spineMask[i]) &&
+                                 (segState[i].load(std::memory_order_relaxed) == 2);
+            if (dropDna || dropSeg) {
+                ChalGenome &g = aln.genomes[i];
+                const uint64_t dsz = dropDna ? g.dnaPacked.size() : 0ULL;
+                const uint64_t ssz = dropSeg ? (g.topBlob.rawSize + g.botBlob.rawSize) : 0ULL;
+                evictGenomeData(g, dropSeg, dropDna);
+                if (dropDna) {
+                    dnaState[i].store(0, std::memory_order_relaxed);
+                    uint64_t cur = loadedDnaBytes.load(std::memory_order_relaxed);
+                    loadedDnaBytes.store((cur >= dsz) ? (cur - dsz) : 0ULL, std::memory_order_relaxed);
+                }
+                if (dropSeg) {
+                    segState[i].store(0, std::memory_order_relaxed);
+                    uint64_t cur = loadedSegBytes.load(std::memory_order_relaxed);
+                    loadedSegBytes.store((cur >= ssz) ? (cur - ssz) : 0ULL, std::memory_order_relaxed);
+                }
+                evictedAny = true;
+            }
+        }
+#if defined(__GLIBC__)
+        if (evictedAny) {
+            (void)::malloc_trim(0);
+        }
+#else
+        (void)evictedAny;
+#endif
     }
 
     inline void ensureGenomeDna(int32_t gIdx, int numThreads = 1) const {
@@ -272,6 +322,7 @@ struct MafContext {
         segLastTick = std::make_unique<std::atomic<uint64_t>[]>(nGen);
         dnaLastTick = std::make_unique<std::atomic<uint64_t>[]>(nGen);
         uint64_t estEmitDnaBytes = 0;
+        uint64_t estEmitDnaPackedBytes = 0;
         uint64_t estScopeSegBytes = 0;
         for (size_t i = 0; i < nGen; ++i) {
             segState[i].store(0, std::memory_order_relaxed);
@@ -280,28 +331,60 @@ struct MafContext {
             dnaLastTick[i].store(0, std::memory_order_relaxed);
             if (emitMask[i] || opts.printTree) {
                 estEmitDnaBytes += aln.genomes[i].totalSequenceLength;
+                estEmitDnaPackedBytes += (aln.genomes[i].totalSequenceLength + 1ULL) / 2ULL;
             }
             if (scopeMask[i] || opts.global) {
                 estScopeSegBytes += aln.genomes[i].topBlob.rawSize + aln.genomes[i].botBlob.rawSize;
             }
         }
 
-        const char *forceStreamEnv = std::getenv("RC_CHAL_STREAM_SHARDS");
-        const bool forceStream = (forceStreamEnv != nullptr && forceStreamEnv[0] == '1');
-        if (const char *capEnv = std::getenv("RC_CHAL_STREAM_CACHE_BYTES")) {
+        const uint64_t totalBudget = detectEffectiveCacheBudgetBytes("RC_MAF_CACHE_GIB");
+        if (const char *capEnv = std::getenv("RC_CHAL_STREAM_CACHE_BYTES"); capEnv && capEnv[0] != '\0') {
             uint64_t cap = std::strtoull(capEnv, nullptr, 10);
             dnaCacheBudgetBytes = cap;
             segCacheBudgetBytes = cap;
-        } else if (const char *gibEnv = std::getenv("RC_MAF_CACHE_GIB"); gibEnv && gibEnv[0] != '\0') {
-            uint64_t tot = std::max<uint64_t>(1ULL, std::strtoull(gibEnv, nullptr, 10)) << 30;
-            dnaCacheBudgetBytes = std::max<uint64_t>(256ULL << 20, tot / 4ULL);
-            segCacheBudgetBytes = tot - dnaCacheBudgetBytes;
+        } else {
+            dnaCacheBudgetBytes = std::max<uint64_t>(256ULL << 20, totalBudget / 4ULL);
+            segCacheBudgetBytes = totalBudget - dnaCacheBudgetBytes;
         }
-        streamingShards = forceStream ||
-                          (aln.isSharded && (estEmitDnaBytes > dnaCacheBudgetBytes || estScopeSegBytes > segCacheBudgetBytes)) ||
-                          (estEmitDnaBytes > (32ULL << 30));
 
-        if (streamingShards) {
+        const char *forceBatchEnv = std::getenv("RC_CHAL_CLADE_BATCH_MAX_TARGETS");
+        const bool forceBatch = (forceBatchEnv != nullptr && std::atol(forceBatchEnv) > 0);
+        const char *forceStreamEnv = std::getenv("RC_CHAL_STREAM_SHARDS");
+        const bool forceStream = (forceStreamEnv != nullptr && forceStreamEnv[0] == '1');
+        const bool canUseFastInterval = !opts.unique && (opts.maxRefGap == 0) && !opts.global && !opts.printTree;
+
+        std::vector<int32_t> spineSeeds = {refGenomeIdx};
+        if (aln.rootGenomeIdx >= 0 && aln.rootGenomeIdx != refGenomeIdx) {
+            spineSeeds.push_back(aln.rootGenomeIdx);
+        }
+        spineMask = aln.getSpanningTreeMask(spineSeeds);
+
+        if (canUseFastInterval && (forceBatch || (estScopeSegBytes + estEmitDnaPackedBytes > totalBudget))) {
+            cladeBatches = buildCladeBatches(aln, refGenomeIdx, scopeMask, emitMask, emitMask, totalBudget);
+            if (cladeBatches.size() > 1) {
+                cladeBatchedMode = true;
+            }
+        }
+
+        streamingShards = forceStream || cladeBatchedMode ||
+                          (aln.isSharded && (estEmitDnaBytes > dnaCacheBudgetBytes || estScopeSegBytes > segCacheBudgetBytes)) ||
+                          (estEmitDnaBytes > (32ULL << 30)) ||
+                          (estScopeSegBytes + estEmitDnaPackedBytes > totalBudget);
+
+        if (cladeBatchedMode) {
+            for (size_t i = 0; i < nGen; ++i) {
+                if (spineMask[i]) {
+                    ensureGenomeSegs(static_cast<int32_t>(i));
+                }
+            }
+            if (emitMask[static_cast<size_t>(refGenomeIdx)]) {
+                ensureGenomeDna(refGenomeIdx, std::max(1, opts.numThreads));
+            }
+            std::cerr << "[rabbit-hal2maf] Bounded-RAM clade-batched mode: " << cladeBatches.size()
+                      << " clade batches (full est " << ((estScopeSegBytes + estEmitDnaPackedBytes) >> 30)
+                      << " GiB > budget " << (totalBudget >> 30) << " GiB)\n";
+        } else if (streamingShards) {
             /* Preload ONLY the reference genome's segment tables; all other shards load lazily on demand! */
             ensureGenomeSegs(refGenomeIdx);
         } else {
@@ -404,9 +487,16 @@ struct IntervalRun {
 class IntervalRunExtractor {
   public:
     const MafContext &ctx;
+    const std::vector<uint8_t> &activeScopeMask;
+    const std::vector<uint8_t> &activeEmitMask;
     std::vector<RunHit> tempHits;
 
-    explicit IntervalRunExtractor(const MafContext &c) : ctx(c) {
+    explicit IntervalRunExtractor(const MafContext &c,
+                                  const std::vector<uint8_t> *scopeOverride = nullptr,
+                                  const std::vector<uint8_t> *emitOverride = nullptr)
+        : ctx(c),
+          activeScopeMask(scopeOverride != nullptr ? *scopeOverride : c.scopeMask),
+          activeEmitMask(emitOverride != nullptr ? *emitOverride : c.emitMask) {
         tempHits.reserve(ctx.aln.genomes.size() * 2);
     }
 
@@ -479,7 +569,7 @@ class IntervalRunExtractor {
     }
 
     inline void recordHit(int32_t gIdx, hal_index_t gPos, bool rev) {
-        if (!ctx.emitMask[static_cast<size_t>(gIdx)]) {
+        if (!activeEmitMask[static_cast<size_t>(gIdx)]) {
             return;
         }
         const ChalGenome &g = ctx.aln.genomes[static_cast<size_t>(gIdx)];
@@ -496,7 +586,7 @@ class IntervalRunExtractor {
             return;
         }
         int32_t pGIdx = g.parentGenomeIdx;
-        if (!ctx.scopeMask[static_cast<size_t>(pGIdx)]) {
+        if (!activeScopeMask[static_cast<size_t>(pGIdx)]) {
             return;
         }
         if (ctx.opts.noDupes && !isCanonicalParalog(gIdx, tIdx)) {
@@ -530,7 +620,7 @@ class IntervalRunExtractor {
     void updateChild(int32_t gIdx, hal_index_t bIdx, hal_index_t bPos, bool bRev, uint32_t childSlot) {
         const ChalGenome &g = ctx.aln.genomes[static_cast<size_t>(gIdx)];
         int32_t cGIdx = g.childGenomeIdxs[childSlot];
-        if (!ctx.scopeMask[static_cast<size_t>(cGIdx)]) {
+        if (!activeScopeMask[static_cast<size_t>(cGIdx)]) {
             return;
         }
         hal_index_t cTopIdx = g.botChildIndex(bIdx, childSlot);
@@ -562,7 +652,7 @@ class IntervalRunExtractor {
             return;
         }
         const ChalGenome &g = ctx.aln.genomes[static_cast<size_t>(gIdx)];
-        if (g.parentGenomeIdx < 0 || !ctx.scopeMask[static_cast<size_t>(g.parentGenomeIdx)]) {
+        if (g.parentGenomeIdx < 0 || !activeScopeMask[static_cast<size_t>(g.parentGenomeIdx)]) {
             return;
         }
         hal_index_t nextIdx = g.topNextParalogy[static_cast<size_t>(firstTopIdx)];
@@ -891,7 +981,9 @@ void formatSingleBlock(const MafContext &ctx,
                        const IntervalRun *runs,
                        const RunHit *allHits,
                        std::vector<char> &seqScratch,
-                       std::vector<char> &outBuf) {
+                       std::vector<char> &outBuf,
+                       const char *dnaPool = nullptr,
+                       const uint64_t *hitDnaOff = nullptr) {
     const uint32_t A = blk.rowCount;
     const uint32_t W = blk.totalCols;
     seqScratch.assign(static_cast<size_t>(A) * W, '-');
@@ -941,27 +1033,31 @@ void formatSingleBlock(const MafContext &ctx,
             }
 
             char *dst = seqScratch.data() + static_cast<size_t>(rowIdx) * W + colOff;
-            const SeqMeta &rowSm = ctx.seqMetaByKey[key];
-            const char *seqAscii = rowSm.dnaAscii;
-            if (seqAscii != nullptr) {
-                if (!hits[h].rev) {
-                    const char *src = seqAscii + hits[h].seqRelPos + sl.offsetInRun;
-                    std::memcpy(dst, src, len);
-                } else {
-                    const char *src = seqAscii + (hits[h].seqRelPos - static_cast<hal_index_t>(sl.offsetInRun));
-                    for (uint32_t k = 0; k < len; ++k) {
-                        dst[k] = static_cast<char>(kRevCompAscii[static_cast<uint8_t>(src[-static_cast<ptrdiff_t>(k)])]);
-                    }
-                }
+            if (dnaPool != nullptr && hitDnaOff != nullptr) {
+                std::memcpy(dst, dnaPool + hitDnaOff[run.hitBegin + h] + sl.offsetInRun, len);
             } else {
-                const uint8_t *packed = ctx.aln.genomes[static_cast<size_t>(rowSm.genomeIdx)].dnaPacked.data();
-                if (!hits[h].rev) {
-                    hal_index_t gStart = rowSm.seqStartPos + hits[h].seqRelPos + static_cast<hal_index_t>(sl.offsetInRun);
-                    unpackDnaSlice(packed, gStart, len, dst);
+                const SeqMeta &rowSm = ctx.seqMetaByKey[key];
+                const char *seqAscii = rowSm.dnaAscii;
+                if (seqAscii != nullptr) {
+                    if (!hits[h].rev) {
+                        const char *src = seqAscii + hits[h].seqRelPos + sl.offsetInRun;
+                        std::memcpy(dst, src, len);
+                    } else {
+                        const char *src = seqAscii + (hits[h].seqRelPos - static_cast<hal_index_t>(sl.offsetInRun));
+                        for (uint32_t k = 0; k < len; ++k) {
+                            dst[k] = static_cast<char>(kRevCompAscii[static_cast<uint8_t>(src[-static_cast<ptrdiff_t>(k)])]);
+                        }
+                    }
                 } else {
-                    hal_index_t gHighest = rowSm.seqStartPos + (hits[h].seqRelPos - static_cast<hal_index_t>(sl.offsetInRun));
-                    hal_index_t gLowStart = gHighest - static_cast<hal_index_t>(len) + 1;
-                    unpackDnaSliceRevComp(packed, gLowStart, len, dst);
+                    const uint8_t *packed = ctx.aln.genomes[static_cast<size_t>(rowSm.genomeIdx)].dnaPacked.data();
+                    if (!hits[h].rev) {
+                        hal_index_t gStart = rowSm.seqStartPos + hits[h].seqRelPos + static_cast<hal_index_t>(sl.offsetInRun);
+                        unpackDnaSlice(packed, gStart, len, dst);
+                    } else {
+                        hal_index_t gHighest = rowSm.seqStartPos + (hits[h].seqRelPos - static_cast<hal_index_t>(sl.offsetInRun));
+                        hal_index_t gLowStart = gHighest - static_cast<hal_index_t>(len) + 1;
+                        unpackDnaSliceRevComp(packed, gLowStart, len, dst);
+                    }
                 }
             }
         }
@@ -1081,6 +1177,362 @@ class OutputSink {
     }
 };
 
+void runPhase2And3AndEmit(const MafContext &ctx,
+                          ExactMafBlockState &blockState,
+                          OutputSink &sink,
+                          uint32_t refSortKey,
+                          const std::vector<IntervalRun> &runs,
+                          const std::vector<RunHit> &allHits,
+                          int fmtNumThreads,
+                          const char *dnaPool,
+                          const uint64_t *hitDnaOff) {
+    const size_t totalRuns = runs.size();
+    std::vector<BlockSlice> allSlices;
+    std::vector<BlockRowSpec> allRows;
+    std::vector<MafBlockSpec> allBlocks;
+    allSlices.reserve(totalRuns + 16);
+    allBlocks.reserve(totalRuns / 2 + 16);
+    allRows.reserve(std::min<size_t>((totalRuns / 2 + 16) * std::min<size_t>(ctx.aln.genomes.size(), 64u), 16ULL << 20));
+
+    const size_t totalSeqKeys = ctx.seqMetaByKey.size();
+    std::vector<uint8_t> colMapPresent(totalSeqKeys, 0);
+    std::vector<uint32_t> presentKeysSorted;
+    presentKeysSorted.reserve(64);
+
+    auto markRunInColMap = [&](const RunHit *hits, size_t nHits) {
+        bool addedNew = false;
+        for (size_t i = 0; i < nHits; ++i) {
+            uint32_t k = hits[i].seqSortKey;
+            if (!colMapPresent[k]) {
+                colMapPresent[k] = 1;
+                presentKeysSorted.push_back(k);
+                addedNew = true;
+            }
+        }
+        if (addedNew && presentKeysSorted.size() > 1) {
+            std::sort(presentKeysSorted.begin(), presentKeysSorted.end());
+        }
+    };
+
+    auto defragmentColMap = [&](const RunHit *curHits, size_t nCurHits) {
+        size_t hIdx = 0;
+        size_t outIdx = 0;
+        for (uint32_t k : presentKeysSorted) {
+            while (hIdx < nCurHits && curHits[hIdx].seqSortKey < k) {
+                ++hIdx;
+            }
+            if (hIdx < nCurHits && curHits[hIdx].seqSortKey == k) {
+                presentKeysSorted[outIdx++] = k;
+            } else {
+                colMapPresent[k] = 0;
+            }
+        }
+        presentKeysSorted.resize(outIdx);
+    };
+
+    bool hasOpenBlock = false;
+    uint32_t curSliceBegin = 0;
+    uint32_t curBlockCols = 0;
+    size_t numBlocks = 0;
+
+    for (uint32_t rIdx = 0; rIdx < runs.size(); ++rIdx) {
+        const IntervalRun &run = runs[rIdx];
+        const RunHit *hits = allHits.data() + run.hitBegin;
+        const size_t nHits = run.hitCount;
+        markRunInColMap(hits, nHits);
+
+        uint32_t off = 0;
+        while (off < run.runLen) {
+            uint32_t rem = run.runLen - off;
+            if (!hasOpenBlock) {
+                blockState.initBlock(hits, nHits, off, refSortKey,
+                                     run.refSeqPos + static_cast<hal_index_t>(off),
+                                     colMapPresent, presentKeysSorted);
+                curSliceBegin = static_cast<uint32_t>(allSlices.size());
+                curBlockCols = 0;
+                hasOpenBlock = true;
+            }
+
+            uint32_t take = blockState.maxAppendableCols(hits, nHits, off, rem);
+            if (take == 0) {
+                if (numBlocks++ % 1000 == 0) {
+                    defragmentColMap(hits, nHits);
+                }
+                uint32_t sliceCnt = static_cast<uint32_t>(allSlices.size()) - curSliceBegin;
+                blockState.emitBlockSpec(curSliceBegin, sliceCnt, curBlockCols, allRows, allBlocks);
+
+                blockState.initBlock(hits, nHits, off, refSortKey,
+                                     run.refSeqPos + static_cast<hal_index_t>(off),
+                                     colMapPresent, presentKeysSorted);
+                curSliceBegin = static_cast<uint32_t>(allSlices.size());
+                curBlockCols = 0;
+                take = blockState.maxAppendableCols(hits, nHits, off, rem);
+                assert(take >= 1);
+            }
+
+            blockState.appendRunSlice(hits, nHits, off, take);
+            allSlices.push_back({rIdx, off, take});
+            curBlockCols += take;
+            off += take;
+        }
+    }
+
+    if (hasOpenBlock && curBlockCols > 0) {
+        uint32_t sliceCnt = static_cast<uint32_t>(allSlices.size()) - curSliceBegin;
+        blockState.emitBlockSpec(curSliceBegin, sliceCnt, curBlockCols, allRows, allBlocks);
+    }
+
+    const size_t nBlocks = allBlocks.size();
+    if (nBlocks == 0) {
+        return;
+    }
+
+    int fmtThreads = std::max(1, std::min(fmtNumThreads, static_cast<int>((nBlocks + 63) / 64)));
+    const size_t batchBlocks = 32768;
+    std::vector<std::vector<char>> threadOutBufs(static_cast<size_t>(fmtThreads));
+
+    for (size_t bBase = 0; bBase < nBlocks; bBase += batchBlocks) {
+        size_t bCount = std::min(batchBlocks, nBlocks - bBase);
+        int activeT = std::max(1, std::min(fmtThreads, static_cast<int>(bCount)));
+
+#pragma omp parallel num_threads(activeT) if (activeT > 1)
+        {
+            int tid = omp_get_thread_num();
+            int nt = omp_get_num_threads();
+            size_t subStart = bBase + (bCount * static_cast<size_t>(tid)) / static_cast<size_t>(nt);
+            size_t subEnd = bBase + (bCount * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nt);
+
+            std::vector<char> &outBuf = threadOutBufs[static_cast<size_t>(tid)];
+            outBuf.clear();
+            std::vector<char> scratch;
+
+            for (size_t bi = subStart; bi < subEnd; ++bi) {
+                const MafBlockSpec &blk = allBlocks[bi];
+                formatSingleBlock(ctx, blk, allRows.data() + blk.rowBegin,
+                                  allSlices.data(), runs.data(), allHits.data(),
+                                  scratch, outBuf, dnaPool, hitDnaOff);
+            }
+        }
+
+        for (int t = 0; t < activeT; ++t) {
+            const auto &buf = threadOutBufs[static_cast<size_t>(t)];
+            if (!buf.empty()) {
+                sink.writeBuffer(buf.data(), buf.size());
+            }
+        }
+    }
+}
+
+void exportChunksWaveCladeBatchedImpl(const MafContext &ctx,
+                                      const MafChunkSpec *chunks,
+                                      size_t count,
+                                      int numThreads,
+                                      std::vector<std::vector<char>> &outRawMafs) {
+    outRawMafs.resize(count);
+    if (count == 0) return;
+
+    const ChalGenome &refGenome = ctx.aln.genomes[static_cast<size_t>(ctx.refGenomeIdx)];
+    std::vector<const ChalSequence *> chunkSeqs(count, nullptr);
+    std::vector<hal_size_t> chunkLens(count, 0);
+    for (size_t ci = 0; ci < count; ++ci) {
+        const ChalSequence *sq = refGenome.getSequence(chunks[ci].refSeqName);
+        if (!sq) {
+            throw chal_exception("Reference sequence not found: " + chunks[ci].refSeqName);
+        }
+        hal_size_t len = chunks[ci].length;
+        if (chunks[ci].start < 0 || chunks[ci].start >= static_cast<hal_index_t>(sq->length) ||
+            static_cast<hal_size_t>(chunks[ci].start) + len > sq->length) {
+            throw chal_exception("Invalid range specified for exportChunksWaveCladeBatched");
+        }
+        if (len == 0) {
+            len = sq->length - static_cast<hal_size_t>(chunks[ci].start);
+        }
+        if (len == 0) {
+            throw chal_exception("Cannot convert zero length sequence");
+        }
+        chunkSeqs[ci] = sq;
+        chunkLens[ci] = len;
+        outRawMafs[ci].clear();
+    }
+
+    const size_t K = ctx.cladeBatches.size();
+    struct CladeChunkData {
+        std::vector<IntervalRun> runs;
+        std::vector<RunHit> hits;
+        std::vector<uint64_t> hitDnaOff;
+    };
+    std::vector<std::vector<CladeChunkData>> perChunkClades(count, std::vector<CladeChunkData>(K));
+    std::vector<std::vector<char>> perChunkDnaPool(count);
+
+    const int useT = std::max(1, numThreads);
+    const int chunkT = std::max(1, std::min(useT, static_cast<int>(count)));
+    bool workerErr = false;
+    std::string workerErrMsg;
+
+    // Phase 1: Clade-partitioned extraction + immediate 4-bit DNA unpack into per-chunk pool
+    for (size_t kb = 0; kb < K; ++kb) {
+        const CladeBatch &batch = ctx.cladeBatches[kb];
+        ctx.preloadCladeBatch(batch, useT);
+
+#pragma omp parallel num_threads(chunkT) if (chunkT > 1)
+        {
+            IntervalRunExtractor extractor(ctx, &batch.scopeMask, &batch.targetMask);
+#pragma omp for schedule(dynamic, 1)
+            for (size_t ci = 0; ci < count; ++ci) {
+                if (workerErr) continue;
+                try {
+                    const ChalSequence *sq = chunkSeqs[ci];
+                    const hal_index_t startPos = chunks[ci].start;
+                    const hal_size_t len = chunkLens[ci];
+                    const hal_index_t globalFirst = sq->startPos + startPos;
+                    const hal_index_t globalEnd = globalFirst + static_cast<hal_index_t>(len);
+
+                    CladeChunkData &cd = perChunkClades[ci][kb];
+                    std::vector<char> &dnaPool = perChunkDnaPool[ci];
+                    hal_index_t pos = globalFirst;
+                    while (pos < globalEnd) {
+                        const uint32_t rLen = extractor.extractAt(ctx.refGenomeIdx, pos, globalEnd - pos);
+                        const uint32_t hBeg = static_cast<uint32_t>(cd.hits.size());
+                        const size_t nH = extractor.tempHits.size();
+                        for (size_t hi = 0; hi < nH; ++hi) {
+                            const RunHit &h = extractor.tempHits[hi];
+                            const SeqMeta &sm = ctx.seqMetaByKey[h.seqSortKey];
+                            const uint8_t *packed = ctx.aln.genomes[static_cast<size_t>(sm.genomeIdx)].dnaPacked.data();
+                            const uint64_t dOff = static_cast<uint64_t>(dnaPool.size());
+                            dnaPool.resize(dOff + rLen);
+                            if (!h.rev) {
+                                unpackDnaSlice(packed, sm.seqStartPos + h.seqRelPos, rLen, dnaPool.data() + dOff);
+                            } else {
+                                const hal_index_t gHighest = sm.seqStartPos + h.seqRelPos;
+                                unpackDnaSliceRevComp(
+                                    packed, gHighest - static_cast<hal_index_t>(rLen) + 1, rLen, dnaPool.data() + dOff);
+                            }
+                            cd.hits.push_back(h);
+                            cd.hitDnaOff.push_back(dOff);
+                        }
+                        cd.runs.push_back({pos - sq->startPos, rLen, hBeg, static_cast<uint32_t>(nH)});
+                        pos += static_cast<hal_index_t>(rLen);
+                    }
+                } catch (const std::exception &e) {
+#pragma omp critical
+                    {
+                        if (!workerErr) {
+                            workerErr = true;
+                            workerErrMsg = e.what();
+                        }
+                    }
+                }
+            }
+        }
+        ctx.evictNonSpineGenomes();
+        if (workerErr) {
+            throw chal_exception(workerErrMsg);
+        }
+    }
+
+    // Phase 2 & 3: Exact sweep-line merge of K clade run lists + Phase 2/3 MAF emission (zero shards resident!)
+    const std::string mafHdr = "##maf version=1 scoring=N/A\n# hal " + ctx.aln.getNewickTree() + "\n\n";
+#pragma omp parallel num_threads(chunkT) if (chunkT > 1)
+    {
+        struct MergedHitPair {
+            RunHit hit;
+            uint64_t dnaOff;
+        };
+        std::vector<MergedHitPair> stepHits;
+        stepHits.reserve(ctx.aln.genomes.size() * 2);
+
+#pragma omp for schedule(dynamic, 1)
+        for (size_t ci = 0; ci < count; ++ci) {
+            if (workerErr) continue;
+            try {
+                const ChalSequence *sq = chunkSeqs[ci];
+                const hal_index_t startPos = chunks[ci].start;
+                const hal_index_t endPos = startPos + static_cast<hal_index_t>(chunkLens[ci]);
+                const uint32_t refSortKey =
+                    ctx.genomeSeqToSortKey[static_cast<size_t>(ctx.refGenomeIdx)][static_cast<size_t>(sq->seqIdxInGenome)];
+
+                auto &clades = perChunkClades[ci];
+                std::vector<size_t> curs(K, 0);
+                std::vector<IntervalRun> mergedRuns;
+                std::vector<RunHit> mergedHits;
+                std::vector<uint64_t> mergedHitDnaOff;
+
+                hal_index_t curPos = startPos;
+                while (curPos < endPos) {
+                    hal_index_t nextPos = endPos;
+                    for (size_t k = 0; k < K; ++k) {
+                        const auto &rv = clades[k].runs;
+                        while (curs[k] < rv.size() &&
+                               curPos >= rv[curs[k]].refSeqPos + static_cast<hal_index_t>(rv[curs[k]].runLen)) {
+                            ++curs[k];
+                        }
+                        if (curs[k] < rv.size()) {
+                            const hal_index_t rEnd = rv[curs[k]].refSeqPos + static_cast<hal_index_t>(rv[curs[k]].runLen);
+                            if (rEnd < nextPos) nextPos = rEnd;
+                        }
+                    }
+                    const uint32_t segLen = static_cast<uint32_t>(nextPos - curPos);
+                    stepHits.clear();
+                    for (size_t k = 0; k < K; ++k) {
+                        const auto &cd = clades[k];
+                        if (curs[k] >= cd.runs.size()) continue;
+                        const IntervalRun &rk = cd.runs[curs[k]];
+                        const uint32_t delta = static_cast<uint32_t>(curPos - rk.refSeqPos);
+                        for (uint32_t hi = 0; hi < rk.hitCount; ++hi) {
+                            RunHit adj = cd.hits[rk.hitBegin + hi];
+                            adj.seqRelPos = adj.rev
+                                                ? (adj.seqRelPos - static_cast<hal_index_t>(delta))
+                                                : (adj.seqRelPos + static_cast<hal_index_t>(delta));
+                            stepHits.push_back({adj, cd.hitDnaOff[rk.hitBegin + hi] + delta});
+                        }
+                    }
+                    if (stepHits.size() > 1) {
+                        std::stable_sort(stepHits.begin(), stepHits.end(),
+                                         [](const MergedHitPair &a, const MergedHitPair &b) {
+                                             return a.hit.seqSortKey < b.hit.seqSortKey;
+                                         });
+                    }
+                    const uint32_t hBeg = static_cast<uint32_t>(mergedHits.size());
+                    for (const auto &p : stepHits) {
+                        mergedHits.push_back(p.hit);
+                        mergedHitDnaOff.push_back(p.dnaOff);
+                    }
+                    mergedRuns.push_back({curPos, segLen, hBeg, static_cast<uint32_t>(stepHits.size())});
+                    curPos = nextPos;
+                }
+
+                // Release per-clade intermediate run arrays immediately before Phase 2/3
+                std::vector<CladeChunkData>().swap(perChunkClades[ci]);
+
+                OutputSink sink(&outRawMafs[ci]);
+                sink.writeBuffer(mafHdr.data(), mafHdr.size());
+                ExactMafBlockState blockState(ctx);
+                runPhase2And3AndEmit(ctx,
+                                     blockState,
+                                     sink,
+                                     refSortKey,
+                                     mergedRuns,
+                                     mergedHits,
+                                     (count == 1) ? useT : 1,
+                                     perChunkDnaPool[ci].data(),
+                                     mergedHitDnaOff.data());
+                std::vector<char>().swap(perChunkDnaPool[ci]);
+            } catch (const std::exception &e) {
+#pragma omp critical
+                {
+                    if (!workerErr) {
+                        workerErr = true;
+                        workerErrMsg = e.what();
+                    }
+                }
+            }
+        }
+    }
+    if (workerErr) {
+        throw chal_exception(workerErrMsg);
+    }
+}
+
 void convertSequenceFast(MafContext &ctx,
                          ExactMafBlockState &blockState,
                          OutputSink &sink,
@@ -1096,6 +1548,27 @@ void convertSequenceFast(MafContext &ctx,
     }
     if (length == 0) {
         throw chal_exception("Cannot convert zero length sequence");
+    }
+
+    if (ctx.cladeBatchedMode) {
+        MafChunkSpec sp{refSeq.name, startPosition, length};
+        std::vector<std::vector<char>> bufs;
+        exportChunksWaveCladeBatchedImpl(ctx, &sp, 1, std::max(1, ctx.opts.numThreads), bufs);
+        if (!bufs.empty() && !bufs[0].empty()) {
+            const char *p = bufs[0].data();
+            const char *end = p + bufs[0].size();
+            if (ctx.opts.append || !sink.shouldWriteHeaderPerHalRule()) {
+                // Strip leading header lines when appending to an existing MAF stream
+                while (p < end) {
+                    const char *nl = static_cast<const char *>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
+                    const char *next = nl ? (nl + 1) : end;
+                    if (p[0] != '#' && p[0] != '\n') break;
+                    p = next;
+                }
+            }
+            sink.writeBuffer(p, static_cast<size_t>(end - p));
+        }
+        return;
     }
 
     if (!ctx.opts.append && sink.shouldWriteHeaderPerHalRule()) {
@@ -1172,7 +1645,7 @@ void convertSequenceFast(MafContext &ctx,
     std::vector<MafBlockSpec> allBlocks;
     allSlices.reserve(totalRuns + 16);
     allBlocks.reserve(totalRuns / 2 + 16);
-    allRows.reserve((totalRuns / 2 + 16) * ctx.aln.genomes.size());
+    allRows.reserve(std::min<size_t>((totalRuns / 2 + 16) * std::min<size_t>(ctx.aln.genomes.size(), 64u), 16ULL << 20));
 
     const size_t totalSeqKeys = ctx.seqMetaByKey.size();
     std::vector<uint8_t> colMapPresent(totalSeqKeys, 0);
@@ -2613,6 +3086,17 @@ void ChalMafBatchExporter::exportChunkToBuffer(const std::string &refSeqName,
 
 bool ChalMafBatchExporter::isStreamingMode() const {
     return impl_->ctx.streamingShards;
+}
+
+bool ChalMafBatchExporter::isCladeBatchedMode() const {
+    return impl_->ctx.cladeBatchedMode;
+}
+
+void ChalMafBatchExporter::exportChunksWaveCladeBatched(const MafChunkSpec *chunks,
+                                                        size_t count,
+                                                        int numThreads,
+                                                        std::vector<std::vector<char>> &outRawMafs) const {
+    exportChunksWaveCladeBatchedImpl(impl_->ctx, chunks, count, numThreads, outRawMafs);
 }
 
 void ChalMafBatchExporter::evictStreamingCachesIfNeeded() const {

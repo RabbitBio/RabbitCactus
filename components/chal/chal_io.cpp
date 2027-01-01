@@ -837,14 +837,232 @@ BlobLoc writeCompressedBlob(int fd, uint64_t &cursor, const uint8_t *raw, size_t
     return loc;
 }
 
+struct ZstdBlobBlockIndex {
+    uint64_t expectedRawSize = 0;
+    uint32_t blockSize = 0;
+    uint32_t numBlocks = 0;
+    std::vector<uint64_t> compSizes;
+    std::vector<uint64_t> fileOffsets;
+};
+
+ZstdBlobBlockIndex readZstdBlobHeaderFromFd(int fd, const BlobLoc &loc) {
+    if (loc.compSize < 16) {
+        throw chal_exception("Corrupt ZSTD blob header");
+    }
+    uint8_t hdr16[16];
+    preadFull(fd, hdr16, 16, loc.offset);
+    ZstdBlobBlockIndex idx;
+    std::memcpy(&idx.expectedRawSize, hdr16, 8);
+    std::memcpy(&idx.blockSize, hdr16 + 8, 4);
+    std::memcpy(&idx.numBlocks, hdr16 + 12, 4);
+    if (idx.expectedRawSize != loc.rawSize) {
+        throw chal_exception("ZSTD blob uncompressed size mismatch");
+    }
+    if (idx.numBlocks > 0 && idx.blockSize == 0) {
+        throw chal_exception("Corrupt ZSTD blob zero blockSize");
+    }
+    const size_t headerSz = 16 + sizeof(uint64_t) * static_cast<size_t>(idx.numBlocks);
+    if (loc.compSize < headerSz) {
+        throw chal_exception("Corrupt ZSTD blob block table");
+    }
+    idx.compSizes.resize(idx.numBlocks);
+    idx.fileOffsets.resize(idx.numBlocks);
+    if (idx.numBlocks > 0) {
+        preadFull(fd, idx.compSizes.data(), sizeof(uint64_t) * idx.numBlocks, loc.offset + 16);
+    }
+    uint64_t curRel = headerSz;
+    for (uint32_t b = 0; b < idx.numBlocks; ++b) {
+        idx.fileOffsets[b] = loc.offset + curRel;
+        curRel += idx.compSizes[b];
+    }
+    if (curRel > loc.compSize) {
+        throw chal_exception("Corrupt ZSTD blob truncated payload");
+    }
+    return idx;
+}
+
+struct DestSpan {
+    uint8_t *dst = nullptr;
+    size_t begin = 0;
+    size_t end = 0;
+};
+
+void scatterCompressedBlobFromFd(int fd,
+                                 const BlobLoc &loc,
+                                 const DestSpan *spans,
+                                 size_t nSpans,
+                                 int numThreads) {
+    if (loc.rawSize == 0) {
+        return;
+    }
+    const ZstdBlobBlockIndex idx = readZstdBlobHeaderFromFd(fd, loc);
+    if (idx.numBlocks == 0) {
+        return;
+    }
+
+    bool failed = false;
+    std::string errMsg;
+    const int threads = std::max(1, std::min(numThreads, static_cast<int>(idx.numBlocks)));
+#pragma omp parallel num_threads(threads) if (threads > 1)
+    {
+        std::vector<uint8_t> compBuf;
+        std::vector<uint8_t> rawBlk(static_cast<size_t>(idx.blockSize));
+#pragma omp for schedule(dynamic, 1)
+        for (uint32_t b = 0; b < idx.numBlocks; ++b) {
+            if (failed) continue;
+            try {
+                const size_t cSz = static_cast<size_t>(idx.compSizes[b]);
+                if (compBuf.size() < cSz) {
+                    compBuf.resize(cSz);
+                }
+                preadFull(fd, compBuf.data(), cSz, idx.fileOffsets[b]);
+                const size_t s = static_cast<size_t>(b) * static_cast<size_t>(idx.blockSize);
+                const size_t l = std::min(static_cast<size_t>(idx.blockSize), idx.expectedRawSize - s);
+                const size_t dSz = ZSTD_decompress(rawBlk.data(), l, compBuf.data(), cSz);
+                if (ZSTD_isError(dSz) || dSz != l) {
+                    throw chal_exception(
+                        std::string("ZSTD_decompress failed: ") +
+                        (ZSTD_isError(dSz) ? ZSTD_getErrorName(dSz) : "decompressed block length mismatch"));
+                }
+                for (size_t k = 0; k < nSpans; ++k) {
+                    const size_t ovBeg = std::max(s, spans[k].begin);
+                    const size_t ovEnd = std::min(s + l, spans[k].end);
+                    if (ovEnd > ovBeg) {
+                        std::memcpy(spans[k].dst + (ovBeg - spans[k].begin),
+                                    rawBlk.data() + (ovBeg - s),
+                                    ovEnd - ovBeg);
+                    }
+                }
+            } catch (const std::exception &e) {
+#pragma omp critical
+                {
+                    if (!failed) {
+                        failed = true;
+                        errMsg = e.what();
+                    }
+                }
+            }
+        }
+    }
+    if (failed) {
+        throw chal_exception(errMsg);
+    }
+}
+
 void readCompressedBlob(int fd, const BlobLoc &loc, std::vector<uint8_t> &rawOut, int numThreads) {
     rawOut.resize(loc.rawSize);
     if (loc.rawSize == 0) {
         return;
     }
-    std::vector<uint8_t> comp(loc.compSize);
-    preadFull(fd, comp.data(), loc.compSize, loc.offset);
-    decompressParallelZstd(comp.data(), comp.size(), rawOut.data(), loc.rawSize, numThreads);
+    const ZstdBlobBlockIndex idx = readZstdBlobHeaderFromFd(fd, loc);
+    if (idx.numBlocks == 0) {
+        return;
+    }
+
+    bool failed = false;
+    std::string errMsg;
+    const int threads = std::max(1, std::min(numThreads, static_cast<int>(idx.numBlocks)));
+#pragma omp parallel num_threads(threads) if (threads > 1)
+    {
+        std::vector<uint8_t> compBuf;
+#pragma omp for schedule(dynamic, 1)
+        for (uint32_t b = 0; b < idx.numBlocks; ++b) {
+            if (failed) continue;
+            try {
+                const size_t cSz = static_cast<size_t>(idx.compSizes[b]);
+                if (compBuf.size() < cSz) {
+                    compBuf.resize(cSz);
+                }
+                preadFull(fd, compBuf.data(), cSz, idx.fileOffsets[b]);
+                const size_t s = static_cast<size_t>(b) * static_cast<size_t>(idx.blockSize);
+                const size_t l = std::min(static_cast<size_t>(idx.blockSize), idx.expectedRawSize - s);
+                const size_t dSz = ZSTD_decompress(rawOut.data() + s, l, compBuf.data(), cSz);
+                if (ZSTD_isError(dSz) || dSz != l) {
+                    throw chal_exception(
+                        std::string("ZSTD_decompress failed: ") +
+                        (ZSTD_isError(dSz) ? ZSTD_getErrorName(dSz) : "decompressed block length mismatch"));
+                }
+            } catch (const std::exception &e) {
+#pragma omp critical
+                {
+                    if (!failed) {
+                        failed = true;
+                        errMsg = e.what();
+                    }
+                }
+            }
+        }
+    }
+    if (failed) {
+        throw chal_exception(errMsg);
+    }
+}
+
+void readTopSoAFromFd(int fd, const BlobLoc &loc, ChalGenome &g, int numThreads) {
+    const size_t n = g.numTopSegs;
+    if (n == 0) {
+        g.topStart.clear();
+        g.topBottomParse.clear();
+        g.topNextParalogy.clear();
+        g.topParent.clear();
+        g.topParentRev.clear();
+        return;
+    }
+    const size_t sz0 = (n + 1) * sizeof(hal_index_t);
+    const size_t sz1 = n * sizeof(hal_index_t);
+    const size_t sz2 = n * sizeof(hal_index_t);
+    const size_t sz3 = n * sizeof(hal_index_t);
+    const size_t sz4 = n * sizeof(uint8_t);
+    const size_t expected = sz0 + sz1 + sz2 + sz3 + sz4;
+    if (loc.rawSize != expected) {
+        throw chal_exception("Corrupt TOP_BLOB size in .chal for genome " + g.name);
+    }
+    g.topStart.resize(n + 1);
+    g.topBottomParse.resize(n);
+    g.topNextParalogy.resize(n);
+    g.topParent.resize(n);
+    g.topParentRev.resize(n);
+
+    const DestSpan spans[5] = {
+        {reinterpret_cast<uint8_t *>(g.topStart.data()), 0, sz0},
+        {reinterpret_cast<uint8_t *>(g.topBottomParse.data()), sz0, sz0 + sz1},
+        {reinterpret_cast<uint8_t *>(g.topNextParalogy.data()), sz0 + sz1, sz0 + sz1 + sz2},
+        {reinterpret_cast<uint8_t *>(g.topParent.data()), sz0 + sz1 + sz2, sz0 + sz1 + sz2 + sz3},
+        {reinterpret_cast<uint8_t *>(g.topParentRev.data()), sz0 + sz1 + sz2 + sz3, expected},
+    };
+    scatterCompressedBlobFromFd(fd, loc, spans, 5, numThreads);
+}
+
+void readBotSoAFromFd(int fd, const BlobLoc &loc, ChalGenome &g, int numThreads) {
+    const size_t n = g.numBotSegs;
+    const size_t c = g.botNumChildren;
+    if (n == 0) {
+        g.botStart.clear();
+        g.botTopParse.clear();
+        g.botChildIdx.clear();
+        g.botChildRev.clear();
+        return;
+    }
+    const size_t sz0 = (n + 1) * sizeof(hal_index_t);
+    const size_t sz1 = n * sizeof(hal_index_t);
+    const size_t sz2 = (n * c) * sizeof(hal_index_t);
+    const size_t sz3 = (n * c) * sizeof(uint8_t);
+    const size_t expected = sz0 + sz1 + sz2 + sz3;
+    if (loc.rawSize != expected) {
+        throw chal_exception("Corrupt BOT_BLOB size in .chal for genome " + g.name);
+    }
+    g.botStart.resize(n + 1);
+    g.botTopParse.resize(n);
+    g.botChildIdx.resize(n * c);
+    g.botChildRev.resize(n * c);
+
+    const DestSpan spans[4] = {
+        {reinterpret_cast<uint8_t *>(g.botStart.data()), 0, sz0},
+        {reinterpret_cast<uint8_t *>(g.botTopParse.data()), sz0, sz0 + sz1},
+        {reinterpret_cast<uint8_t *>(g.botChildIdx.data()), sz0 + sz1, sz0 + sz1 + sz2},
+        {reinterpret_cast<uint8_t *>(g.botChildRev.data()), sz0 + sz1 + sz2, expected},
+    };
+    scatterCompressedBlobFromFd(fd, loc, spans, 4, numThreads);
 }
 
 std::vector<uint8_t> serializeTopSoA(const ChalGenome &g) {
@@ -867,37 +1085,6 @@ std::vector<uint8_t> serializeTopSoA(const ChalGenome &g) {
     return raw;
 }
 
-void deserializeTopSoA(ChalGenome &g, const std::vector<uint8_t> &raw) {
-    const size_t n = g.numTopSegs;
-    if (n == 0) {
-        g.topStart.clear();
-        g.topBottomParse.clear();
-        g.topNextParalogy.clear();
-        g.topParent.clear();
-        g.topParentRev.clear();
-        return;
-    }
-    const size_t expected = (n + 1) * sizeof(hal_index_t) + n * sizeof(hal_index_t) * 3 + n * sizeof(uint8_t);
-    if (raw.size() != expected) {
-        throw chal_exception("Corrupt TOP_BLOB size in .chal for genome " + g.name);
-    }
-    const uint8_t *p = raw.data();
-    g.topStart.resize(n + 1);
-    std::memcpy(g.topStart.data(), p, (n + 1) * sizeof(hal_index_t));
-    p += (n + 1) * sizeof(hal_index_t);
-    g.topBottomParse.resize(n);
-    std::memcpy(g.topBottomParse.data(), p, n * sizeof(hal_index_t));
-    p += n * sizeof(hal_index_t);
-    g.topNextParalogy.resize(n);
-    std::memcpy(g.topNextParalogy.data(), p, n * sizeof(hal_index_t));
-    p += n * sizeof(hal_index_t);
-    g.topParent.resize(n);
-    std::memcpy(g.topParent.data(), p, n * sizeof(hal_index_t));
-    p += n * sizeof(hal_index_t);
-    g.topParentRev.resize(n);
-    std::memcpy(g.topParentRev.data(), p, n * sizeof(uint8_t));
-}
-
 std::vector<uint8_t> serializeBotSoA(const ChalGenome &g) {
     if (g.numBotSegs == 0) {
         return {};
@@ -918,37 +1105,6 @@ std::vector<uint8_t> serializeBotSoA(const ChalGenome &g) {
         std::memcpy(p, g.botChildRev.data(), (n * c) * sizeof(uint8_t));
     }
     return raw;
-}
-
-void deserializeBotSoA(ChalGenome &g, const std::vector<uint8_t> &raw) {
-    const size_t n = g.numBotSegs;
-    const size_t c = g.botNumChildren;
-    if (n == 0) {
-        g.botStart.clear();
-        g.botTopParse.clear();
-        g.botChildIdx.clear();
-        g.botChildRev.clear();
-        return;
-    }
-    const size_t expected =
-        (n + 1) * sizeof(hal_index_t) + n * sizeof(hal_index_t) + (n * c) * sizeof(hal_index_t) + (n * c) * sizeof(uint8_t);
-    if (raw.size() != expected) {
-        throw chal_exception("Corrupt BOT_BLOB size in .chal for genome " + g.name);
-    }
-    const uint8_t *p = raw.data();
-    g.botStart.resize(n + 1);
-    std::memcpy(g.botStart.data(), p, (n + 1) * sizeof(hal_index_t));
-    p += (n + 1) * sizeof(hal_index_t);
-    g.botTopParse.resize(n);
-    std::memcpy(g.botTopParse.data(), p, n * sizeof(hal_index_t));
-    p += n * sizeof(hal_index_t);
-    g.botChildIdx.resize(n * c);
-    g.botChildRev.resize(n * c);
-    if (n * c > 0) {
-        std::memcpy(g.botChildIdx.data(), p, (n * c) * sizeof(hal_index_t));
-        p += (n * c) * sizeof(hal_index_t);
-        std::memcpy(g.botChildRev.data(), p, (n * c) * sizeof(uint8_t));
-    }
 }
 
 } // namespace
@@ -1139,24 +1295,22 @@ void ChalAlignment::loadGenomeTop(int32_t gIdx, int numThreads) {
         return;
     }
     const std::string &srcPath = g.topShardPath.empty() ? filePath : g.topShardPath;
-    std::vector<uint8_t> raw;
     if (fdPool) {
         auto lease = fdPool->acquire(srcPath);
-        readCompressedBlob(lease.fd, g.topBlob, raw, numThreads);
+        readTopSoAFromFd(lease.fd, g.topBlob, g, numThreads);
     } else {
         int fd = ::open(srcPath.c_str(), O_RDONLY);
         if (fd < 0) {
             throw chal_exception("Unable to open " + srcPath + ": " + std::strerror(errno));
         }
         try {
-            readCompressedBlob(fd, g.topBlob, raw, numThreads);
+            readTopSoAFromFd(fd, g.topBlob, g, numThreads);
         } catch (...) {
             ::close(fd);
             throw;
         }
         ::close(fd);
     }
-    deserializeTopSoA(g, raw);
     g.topLoaded = true;
     if (g.needsParseCrossLink && g.botLoaded) {
         updateGenomeParseInfo(g, numThreads);
@@ -1183,24 +1337,22 @@ void ChalAlignment::loadGenomeBot(int32_t gIdx, int numThreads) {
         return;
     }
     const std::string &srcPath = g.botShardPath.empty() ? filePath : g.botShardPath;
-    std::vector<uint8_t> raw;
     if (fdPool) {
         auto lease = fdPool->acquire(srcPath);
-        readCompressedBlob(lease.fd, g.botBlob, raw, numThreads);
+        readBotSoAFromFd(lease.fd, g.botBlob, g, numThreads);
     } else {
         int fd = ::open(srcPath.c_str(), O_RDONLY);
         if (fd < 0) {
             throw chal_exception("Unable to open " + srcPath + ": " + std::strerror(errno));
         }
         try {
-            readCompressedBlob(fd, g.botBlob, raw, numThreads);
+            readBotSoAFromFd(fd, g.botBlob, g, numThreads);
         } catch (...) {
             ::close(fd);
             throw;
         }
         ::close(fd);
     }
-    deserializeBotSoA(g, raw);
     g.botLoaded = true;
     if (g.needsParseCrossLink && g.topLoaded) {
         updateGenomeParseInfo(g, numThreads);
@@ -1238,17 +1390,13 @@ void ChalAlignment::loadAllArrays(int numThreads) {
             }
             if (!g.topLoaded) {
                 if (g.numTopSegs > 0 && g.topBlob.rawSize > 0) {
-                    std::vector<uint8_t> raw;
-                    readCompressedBlob(fd, g.topBlob, raw, numThreads);
-                    deserializeTopSoA(g, raw);
+                    readTopSoAFromFd(fd, g.topBlob, g, numThreads);
                 }
                 g.topLoaded = true;
             }
             if (!g.botLoaded) {
                 if (g.numBotSegs > 0 && g.botBlob.rawSize > 0) {
-                    std::vector<uint8_t> raw;
-                    readCompressedBlob(fd, g.botBlob, raw, numThreads);
-                    deserializeBotSoA(g, raw);
+                    readBotSoAFromFd(fd, g.botBlob, g, numThreads);
                 }
                 g.botLoaded = true;
             }
@@ -2356,6 +2504,316 @@ std::vector<std::string> splitChar(const std::string &s, char delim) {
         start = pos + 1;
     }
     return out;
+}
+
+namespace {
+
+static uint64_t readU64FileIfValid(const std::string &path) {
+    std::ifstream ifs(path);
+    if (!ifs) return 0ULL;
+    std::string tok;
+    if (!(ifs >> tok)) return 0ULL;
+    if (tok == "max" || tok == "unlimited") return 0ULL;
+    char *ep = nullptr;
+    unsigned long long v = std::strtoull(tok.c_str(), &ep, 10);
+    if (ep == tok.c_str() || v == 0ULL || v >= (1ULL << 50)) return 0ULL;
+    return static_cast<uint64_t>(v);
+}
+
+static uint64_t detectCgroupMemoryLimitBytes() {
+    uint64_t limit = 0ULL;
+    auto consider = [&](uint64_t v) {
+        if (v > (64ULL << 20) && (limit == 0ULL || v < limit)) {
+            limit = v;
+        }
+    };
+
+    // Walk /proc/self/cgroup to find the exact Slurm/container cgroup v1 or v2 hierarchy
+    std::ifstream cg("/proc/self/cgroup");
+    if (cg) {
+        std::string line;
+        while (std::getline(cg, line)) {
+            size_t c1 = line.find(':');
+            if (c1 == std::string::npos) continue;
+            size_t c2 = line.find(':', c1 + 1);
+            if (c2 == std::string::npos) continue;
+            std::string controllers = line.substr(c1 + 1, c2 - c1 - 1);
+            std::string relPath = line.substr(c2 + 1);
+            if (!relPath.empty() && relPath[0] == '/') {
+                relPath.erase(0, 1);
+            }
+            if (controllers.empty()) {
+                // cgroup v2 unified hierarchy: walk from leaf up to root
+                std::string cur = relPath;
+                for (;;) {
+                    std::string p = cur.empty()
+                                        ? std::string("/sys/fs/cgroup/memory.max")
+                                        : (std::string("/sys/fs/cgroup/") + cur + "/memory.max");
+                    consider(readU64FileIfValid(p));
+                    if (cur.empty()) break;
+                    size_t sl = cur.rfind('/');
+                    cur = (sl == std::string::npos) ? std::string() : cur.substr(0, sl);
+                }
+            } else if (controllers == "memory" || controllers.find(",memory") != std::string::npos ||
+                       controllers.find("memory,") != std::string::npos) {
+                std::string cur = relPath;
+                for (;;) {
+                    std::string p = cur.empty()
+                                        ? std::string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+                                        : (std::string("/sys/fs/cgroup/memory/") + cur + "/memory.limit_in_bytes");
+                    consider(readU64FileIfValid(p));
+                    if (cur.empty()) break;
+                    size_t sl = cur.rfind('/');
+                    cur = (sl == std::string::npos) ? std::string() : cur.substr(0, sl);
+                }
+            }
+        }
+    }
+
+    // Fallback direct paths
+    consider(readU64FileIfValid("/sys/fs/cgroup/memory/memory.limit_in_bytes"));
+    consider(readU64FileIfValid("/sys/fs/cgroup/memory.max"));
+
+    // Slurm environment limits (in MiB)
+    if (const char *sm = std::getenv("SLURM_MEM_PER_NODE"); sm && sm[0] != '\0') {
+        uint64_t mib = std::strtoull(sm, nullptr, 10);
+        if (mib > 0) consider(mib << 20);
+    }
+    if (const char *sc = std::getenv("SLURM_MEM_PER_CPU"); sc && sc[0] != '\0') {
+        uint64_t mibPerCpu = std::strtoull(sc, nullptr, 10);
+        uint64_t cpus = 0;
+        if (const char *cn = std::getenv("SLURM_CPUS_ON_NODE"); cn && cn[0] != '\0') {
+            cpus = std::strtoull(cn, nullptr, 10);
+        } else if (const char *ct = std::getenv("SLURM_CPUS_PER_TASK"); ct && ct[0] != '\0') {
+            cpus = std::strtoull(ct, nullptr, 10);
+        }
+        if (mibPerCpu > 0 && cpus > 0) {
+            consider((mibPerCpu * cpus) << 20);
+        }
+    }
+
+    return limit;
+}
+
+static void collectPreorderDfsHelper(const ChalAlignment &aln, int32_t u, std::vector<int32_t> &out) {
+    if (u < 0 || static_cast<size_t>(u) >= aln.genomes.size()) return;
+    out.push_back(u);
+    for (int32_t c : aln.genomes[static_cast<size_t>(u)].childGenomeIdxs) {
+        collectPreorderDfsHelper(aln, c, out);
+    }
+}
+
+} // namespace
+
+uint64_t detectEffectiveCacheBudgetBytes(const char *extraGibEnv) {
+    if (const char *bEnv = std::getenv("RC_CHAL_CACHE_BYTES"); bEnv && bEnv[0] != '\0') {
+        uint64_t v = std::strtoull(bEnv, nullptr, 10);
+        if (v > 0) return v;
+    }
+    if (const char *gEnv = std::getenv("RC_CHAL_CACHE_GIB"); gEnv && gEnv[0] != '\0') {
+        uint64_t g = std::strtoull(gEnv, nullptr, 10);
+        if (g > 0) return g << 30;
+    }
+    if (extraGibEnv != nullptr) {
+        if (const char *eEnv = std::getenv(extraGibEnv); eEnv && eEnv[0] != '\0') {
+            uint64_t g = std::strtoull(eEnv, nullptr, 10);
+            if (g > 0) return g << 30;
+        }
+    }
+
+    uint64_t hostAvail = 0ULL;
+    uint64_t hostTotal = 0ULL;
+    std::ifstream memf("/proc/meminfo");
+    if (memf) {
+        std::string key, unit;
+        uint64_t valKb = 0;
+        while (memf >> key >> valKb) {
+            std::getline(memf, unit);
+            if (key == "MemAvailable:" && valKb > 0) {
+                hostAvail = valKb * 1024ULL;
+            } else if (key == "MemTotal:" && valKb > 0) {
+                hostTotal = valKb * 1024ULL;
+            }
+        }
+    }
+    uint64_t availBytes = (hostAvail > 0) ? hostAvail : ((hostTotal > 0) ? hostTotal : (64ULL << 30));
+
+    const uint64_t cgLim = detectCgroupMemoryLimitBytes();
+    if (cgLim > 0 && cgLim < availBytes) {
+        availBytes = cgLim;
+    }
+
+    uint64_t localRanks = 1;
+    for (const char *rkEnv : {"OMPI_COMM_WORLD_LOCAL_SIZE", "MPI_LOCALNRANKS", "PMI_LOCAL_SIZE", "SLURM_NTASKS_PER_NODE"}) {
+        if (const char *v = std::getenv(rkEnv); v && v[0] != '\0') {
+            uint64_t n = std::strtoull(v, nullptr, 10);
+            if (n >= 1 && n <= 1024) {
+                localRanks = n;
+                break;
+            }
+        }
+    }
+
+    const uint64_t perRank = availBytes / localRanks;
+    // Target ~40% of effective cgroup/host memory so Linux page cache, dense matrices, and malloc arenas never OOM
+    const uint64_t budget = (perRank * 2ULL) / 5ULL;
+    return std::max<uint64_t>(512ULL << 20, budget);
+}
+
+std::vector<CladeBatch> buildCladeBatches(const ChalAlignment &aln,
+                                          int32_t refGenomeIdx,
+                                          const std::vector<uint8_t> &fullScopeMask,
+                                          const std::vector<uint8_t> &targetMask,
+                                          const std::vector<uint8_t> &needDnaMask,
+                                          uint64_t batchBudgetBytes) {
+    const size_t nGen = aln.genomes.size();
+    std::vector<CladeBatch> batches;
+    if (nGen == 0 || refGenomeIdx < 0 || static_cast<size_t>(refGenomeIdx) >= nGen) {
+        return batches;
+    }
+
+    size_t maxTargetsPerBatch = 0;
+    if (const char *env = std::getenv("RC_CHAL_CLADE_BATCH_MAX_TARGETS"); env && env[0] != '\0') {
+        long v = std::atol(env);
+        if (v > 0) maxTargetsPerBatch = static_cast<size_t>(v);
+    }
+
+    std::vector<int32_t> preorder;
+    preorder.reserve(nGen);
+    collectPreorderDfsHelper(aln, aln.rootGenomeIdx, preorder);
+    if (preorder.size() < nGen) {
+        std::vector<uint8_t> seen(nGen, 0);
+        for (int32_t g : preorder) seen[static_cast<size_t>(g)] = 1;
+        for (size_t i = 0; i < nGen; ++i) {
+            if (!seen[i]) preorder.push_back(static_cast<int32_t>(i));
+        }
+    }
+
+    auto genomeSegBytes = [&](size_t idx) -> uint64_t {
+        const ChalGenome &g = aln.genomes[idx];
+        return g.topBlob.rawSize + g.botBlob.rawSize;
+    };
+    auto genomeDnaBytes = [&](size_t idx) -> uint64_t {
+        if (idx >= needDnaMask.size() || !needDnaMask[idx]) return 0ULL;
+        return (aln.genomes[idx].totalSequenceLength + 1ULL) / 2ULL;
+    };
+
+    // Pin spine from refGenomeIdx up to the highest ancestor present in fullScopeMask.
+    // Theorem: Including fullScope-clipped spine in every batch's scopeMask guarantees that for every
+    // node u in batch.scopeMask, (u.parent in batch.scopeMask) <==> (u.parent in fullScopeMask),
+    // preserving 100% bit-exact paralog traversal (updateNextTopDup) across all batches!
+    std::vector<uint8_t> spineMask(nGen, 0);
+    {
+        int32_t u = refGenomeIdx;
+        while (u >= 0 && static_cast<size_t>(u) < nGen) {
+            const size_t ui = static_cast<size_t>(u);
+            if (!fullScopeMask.empty() && ui < fullScopeMask.size() && !fullScopeMask[ui]) {
+                break;
+            }
+            spineMask[ui] = 1;
+            u = aln.genomes[ui].parentGenomeIdx;
+        }
+        spineMask[static_cast<size_t>(refGenomeIdx)] = 1;
+    }
+    uint64_t spineBaseBytes = 0ULL;
+    for (size_t i = 0; i < nGen; ++i) {
+        if (spineMask[i]) {
+            spineBaseBytes += genomeSegBytes(i);
+        }
+    }
+    spineBaseBytes += genomeDnaBytes(static_cast<size_t>(refGenomeIdx));
+
+    std::vector<int32_t> curTargets;
+    std::vector<uint8_t> curSpan = spineMask;
+    uint64_t curBytes = spineBaseBytes;
+
+    auto flushBatch = [&]() {
+        if (curTargets.empty()) return;
+        CladeBatch b;
+        b.targetGenomes = curTargets;
+        b.targetMask.assign(nGen, 0);
+        std::vector<int32_t> spanInputs;
+        spanInputs.reserve(curTargets.size() + 1);
+        for (int32_t t : curTargets) {
+            b.targetMask[static_cast<size_t>(t)] = 1;
+            spanInputs.push_back(t);
+        }
+        spanInputs.push_back(refGenomeIdx);
+        b.scopeMask = aln.getSpanningTreeMask(spanInputs);
+        for (size_t i = 0; i < nGen; ++i) {
+            if (spineMask[i]) {
+                b.scopeMask[i] = 1;
+            }
+        }
+        uint64_t exactBytes = 0ULL;
+        for (size_t i = 0; i < nGen; ++i) {
+            if (b.scopeMask[i]) {
+                exactBytes += genomeSegBytes(i);
+            }
+            if (b.targetMask[i] || static_cast<int32_t>(i) == refGenomeIdx) {
+                exactBytes += genomeDnaBytes(i);
+            }
+        }
+        b.estBytes = exactBytes;
+        batches.push_back(std::move(b));
+        curTargets.clear();
+        curSpan = spineMask;
+        curBytes = spineBaseBytes;
+    };
+
+    auto calcDeltaBytes = [&](int32_t t, const std::vector<uint8_t> &spanNow) -> uint64_t {
+        uint64_t add = (t != refGenomeIdx) ? genomeDnaBytes(static_cast<size_t>(t)) : 0ULL;
+        int32_t u = t;
+        while (u >= 0 && static_cast<size_t>(u) < nGen && !spanNow[static_cast<size_t>(u)]) {
+            add += genomeSegBytes(static_cast<size_t>(u));
+            u = aln.genomes[static_cast<size_t>(u)].parentGenomeIdx;
+        }
+        return add;
+    };
+
+    for (int32_t t : preorder) {
+        const size_t ti = static_cast<size_t>(t);
+        if (ti >= targetMask.size() || !targetMask[ti]) continue;
+        const uint64_t addBytes = calcDeltaBytes(t, curSpan);
+        const bool overMem = !curTargets.empty() && batchBudgetBytes > 0 && (curBytes + addBytes > batchBudgetBytes);
+        const bool overCnt = !curTargets.empty() && maxTargetsPerBatch > 0 && (curTargets.size() >= maxTargetsPerBatch);
+        if (overMem || overCnt) {
+            flushBatch();
+        }
+        const uint64_t addAfter = calcDeltaBytes(t, curSpan);
+        int32_t u = t;
+        while (u >= 0 && static_cast<size_t>(u) < nGen && !curSpan[static_cast<size_t>(u)]) {
+            curSpan[static_cast<size_t>(u)] = 1;
+            u = aln.genomes[static_cast<size_t>(u)].parentGenomeIdx;
+        }
+        curBytes += addAfter;
+        curTargets.push_back(t);
+    }
+    flushBatch();
+
+    return batches;
+}
+
+void evictGenomeData(ChalGenome &g, bool evictSegs, bool evictDna) {
+    if (evictDna) {
+        std::vector<uint8_t>().swap(g.dnaPacked);
+        std::vector<char>().swap(g.dnaAscii);
+        g.dnaLoaded = false;
+    }
+    if (evictSegs) {
+        std::vector<hal_index_t>().swap(g.topStart);
+        std::vector<hal_index_t>().swap(g.topBottomParse);
+        std::vector<hal_index_t>().swap(g.topNextParalogy);
+        std::vector<hal_index_t>().swap(g.topParent);
+        std::vector<uint8_t>().swap(g.topParentRev);
+        std::vector<hal_index_t>().swap(g.botStart);
+        std::vector<hal_index_t>().swap(g.botTopParse);
+        std::vector<hal_index_t>().swap(g.botChildIdx);
+        std::vector<uint8_t>().swap(g.botChildRev);
+        g.topLoaded = false;
+        g.botLoaded = false;
+        g.needsParseCrossLink = (g.numTopSegs > 0 && g.numBotSegs > 0);
+    }
 }
 
 } // namespace chal

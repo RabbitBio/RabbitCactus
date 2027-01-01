@@ -38,6 +38,8 @@ CHAL_BINS := \
 	rabbit-halSetMetadata \
 	rabbit-hal2fasta \
 	rabbit-hal2maf \
+	rabbit-hal4dExtract \
+	rabbit-halPhyloP \
 	rabbit-taffy \
 	rabbit-cactus-hal2maf \
 	chal2hal
@@ -75,6 +77,8 @@ chal: deps consolidated
 	mkdir -p bin
 	for b in $(CHAL_BINS); do cp -f $(CHAL_DIR)/$$b bin/$$b; done
 	ln -sfn rabbit-hal2maf bin/chal2maf
+	ln -sfn rabbit-hal4dExtract bin/rabbit-chal-4d
+	ln -sfn rabbit-halPhyloP bin/rabbit-chal-phylop
 
 engine: deps lastz red consolidated paffy chal
 	$(MAKE) -C $(ENGINE_DIR) CXX="$(CXX)" AR="$(AR)" ISA="$(ISA)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" EXTRA_LDFLAGS="$(EXTRA_LDFLAGS)" all
@@ -86,6 +90,7 @@ mpi: dropin
 	mkdir -p bin
 	cp -f $(ENGINE_DIR)/rabbit-cactus-mpi bin/rabbit-cactus-mpi
 	cp -f $(ENGINE_DIR)/rabbit-cactus-hal2maf-mpi bin/rabbit-cactus-hal2maf-mpi
+	cp -f $(ENGINE_DIR)/rabbit-cactus-phylop-mpi bin/rabbit-cactus-phylop-mpi
 
 dropin: lastz red consolidated paffy chal engine
 	mkdir -p dropin
@@ -102,6 +107,8 @@ dropin: lastz red consolidated paffy chal engine
 	ln -sfn ../bin/rabbit-halSetMetadata dropin/halSetMetadata
 	ln -sfn ../bin/rabbit-hal2fasta dropin/hal2fasta
 	ln -sfn ../bin/rabbit-hal2maf dropin/hal2maf
+	ln -sfn ../bin/rabbit-hal4dExtract dropin/hal4dExtract
+	ln -sfn ../bin/rabbit-halPhyloP dropin/halPhyloP
 	ln -sfn ../bin/rabbit-taffy dropin/taffy
 	ln -sfn ../bin/rabbit-cactus-hal2maf dropin/cactus-hal2maf
 	ln -sfn ../bin/chal2hal dropin/chal2hal
@@ -135,6 +142,7 @@ test: dropin
 	@if [ -f tests/test_lastz_l1_l2_equiv.py ]; then python3 tests/test_lastz_l1_l2_equiv.py; fi
 	@if [ -f tests/test_cactus_dropin_lastz.py ]; then python3 tests/test_cactus_dropin_lastz.py; fi
 	@if [ -f tests/test_chal_dropin.py ]; then python3 tests/test_chal_dropin.py; fi
+	@if [ -f tests/test_chal_phylop.py ]; then python3 tests/test_chal_phylop.py; fi
 	@if [ -f tests/test_consolidated_dropin.py ]; then python3 tests/test_consolidated_dropin.py; fi
 	@if [ -f tests/test_m2b_operators.py ]; then CC="$(CC)" CXX="$(CXX)" python3 tests/test_m2b_operators.py; fi
 	@if [ -f tests/test_engine_progressive.py ]; then python3 tests/test_engine_progressive.py; fi

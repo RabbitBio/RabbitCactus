@@ -33,6 +33,12 @@ struct ChalMafOptions {
 
 void runChal2Maf(ChalAlignment &aln, const ChalMafOptions &opts);
 
+struct MafChunkSpec {
+    std::string refSeqName;
+    hal_index_t start = 0;
+    hal_size_t length = 0;
+};
+
 class ChalMafBatchExporter {
   public:
     ChalMafBatchExporter(ChalAlignment &aln, const ChalMafOptions &baseOpts, int initThreads);
@@ -44,7 +50,15 @@ class ChalMafBatchExporter {
                              int innerThreads,
                              std::vector<char> &outBuf) const;
 
+    // Bounded-RAM clade-partitioned multi-chunk wave exporter (100% byte-identical to exportChunkToBuffer,
+    // reading each clade's shards once per wave while keeping Peak RSS strictly under cgroup/RC_MAF_CACHE_GIB).
+    void exportChunksWaveCladeBatched(const MafChunkSpec *chunks,
+                                      size_t count,
+                                      int numThreads,
+                                      std::vector<std::vector<char>> &outRawMafs) const;
+
     bool isStreamingMode() const;
+    bool isCladeBatchedMode() const;
     void evictStreamingCachesIfNeeded() const;
 
   private:

@@ -390,6 +390,29 @@ inline std::string cleanHalOptString(const std::string &s) {
 
 std::vector<std::string> splitChar(const std::string &s, char delim);
 
+// Cgroup- & Slurm-aware process cache budget detection (respects RC_CHAL_CACHE_BYTES / RC_CHAL_CACHE_GIB / extraGibEnv)
+uint64_t detectEffectiveCacheBudgetBytes(const char *extraGibEnv = nullptr);
+
+// Clade-partitioned bounded-RAM streaming batch descriptor (for B10K / 363-bird whole-tree projections)
+struct CladeBatch {
+    std::vector<int32_t> targetGenomes; // disjoint subset of target genomes assigned to this batch
+    std::vector<uint8_t> targetMask;    // [nGen] 1 iff genome belongs to this batch's targetGenomes
+    std::vector<uint8_t> scopeMask;     // [nGen] spanning tree of (targetGenomes U {refGenomeIdx})
+    uint64_t estBytes = 0;              // estimated SegSoA + needed DNA bytes for this batch
+};
+
+// Partitions all genomes with targetMask[g] != 0 into disjoint DFS-preorder clades whose spanning-tree
+// working set (SegSoA + needed 4-bit DNA) fits within batchBudgetBytes.
+std::vector<CladeBatch> buildCladeBatches(const ChalAlignment &aln,
+                                          int32_t refGenomeIdx,
+                                          const std::vector<uint8_t> &fullScopeMask,
+                                          const std::vector<uint8_t> &targetMask,
+                                          const std::vector<uint8_t> &needDnaMask,
+                                          uint64_t batchBudgetBytes);
+
+// Releases uncompressed segment SoA and/or DNA vectors for a genome and resets lazy load flags.
+void evictGenomeData(ChalGenome &g, bool evictSegs, bool evictDna);
+
 // Subtree importers (chal_c2h_builder.cpp)
 void appendCactusSubtree(ChalAlignment &aln,
                          const std::string &c2hPath,
